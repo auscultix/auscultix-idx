@@ -237,6 +237,10 @@ type TxStmt struct {
 	Action string // BEGIN | COMMIT | ROLLBACK
 }
 
+type BackupStmt struct {
+	DestDir string
+}
+
 type parser struct {
 	toks []token
 	pos  int
@@ -352,6 +356,14 @@ func (p *parser) parseOne() (any, error) {
 			_ = p.matchUpper("TRANSACTION")
 		}
 		return &TxStmt{Action: kw}, nil
+	case "BACKUP":
+		p.next()
+		_ = p.matchUpper("TO")
+		dirTok, ok := p.next()
+		if !ok || dirTok.val == ";" {
+			return nil, fmt.Errorf("expected backup destination directory")
+		}
+		return &BackupStmt{DestDir: dirTok.val}, nil
 	case "COMPACT", "SEAL", "VERIFY", "STATS":
 		p.next()
 		tbl := ""

@@ -3,6 +3,7 @@ package connector
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -60,10 +61,22 @@ type rpcGenericResp struct {
 
 // ListenAndServeRPC starts a persistent framed-socket RPC server on network/addr
 // (e.g., "tcp", ":8485" or "unix", "/tmp/auscultix-idx.sock").
+// If TLSCertFile and TLSKeyFile are configured in Options, TLS is enabled automatically.
 func (c *Connector) ListenAndServeRPC(network, addr string) error {
 	ln, err := net.Listen(network, addr)
 	if err != nil {
 		return err
+	}
+	if c.opts.TLSCertFile != "" && c.opts.TLSKeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(c.opts.TLSCertFile, c.opts.TLSKeyFile)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("load RPC TLS keypair: %w", err)
+		}
+		ln = tls.NewListener(ln, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		})
 	}
 	return c.ServeRPC(ln)
 }
@@ -290,7 +303,13 @@ type RPCClient struct {
 }
 
 func DialRPC(network, addr string, opts ConnectOptions) (*RPCClient, error) {
-	nc, err := net.Dial(network, addr)
+	var nc net.Conn
+	var err error
+	if opts.TLSConfig != nil {
+		nc, err = tls.Dial(network, addr, opts.TLSConfig)
+	} else {
+		nc, err = net.Dial(network, addr)
+	}
 	if err != nil {
 		return nil, err
 	}

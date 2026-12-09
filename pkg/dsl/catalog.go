@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -208,6 +209,8 @@ func (c *Catalog) ExecAllCtx(ctx context.Context, sql string) ([]*Result, error)
 			res, execErr = c.execShowTables()
 		case *DescribeTableStmt:
 			res, execErr = c.execDescribeTable(s)
+		case *BackupStmt:
+			res, execErr = c.execBackup(s)
 		case *SelectStmt:
 			if s.Join != nil {
 				res, execErr = c.execSelectWithJoin(s)
@@ -694,4 +697,115 @@ func (c *Catalog) execDescribeTable(s *DescribeTableStmt) (*Result, error) {
 		Rows:    rows,
 		Stats:   &st,
 	}, nil
+}
+
+func (c *Catalog) execBackup(s *BackupStmt) (*Result, error) {
+	if err := c.Backup(s.DestDir); err != nil {
+		return nil, err
+	}
+	return &Result{
+		Command: "BACKUP",
+		Rows:    []map[string]any{{"dest": s.DestDir}},
+		Count:   1,
+	}, nil
+}
+
+// Backup flushes all tables and atomically writes a crash-consistent snapshot
+// of the entire catalog (catalog.json + all tables) to destDir.
+func (c *Catalog) Backup(destDir string) error {
+	if strings.TrimSpace(destDir) == "" {
+		return fmt.Errorf("backup destination directory is required")
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if err := os.MkdirAll(filepath.Dir(destDir), 0755); err != nil {
+		return err
+	}
+	tmpDest := fmt.Sprintf("%s.tmp.%d", destDir, os.Getpid())
+	_ = os.RemoveAll(tmpDest)
+	if err := os.MkdirAll(filepath.Join(tmpDest, "tables"), 0755); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(tmpDest)
+		}
+	}()
+
+	for name, mt := range c.tables {
+		if err := mt.target.Flush(); err != nil {
+			return fmt.Errorf("flush table %s: %w", name, err)
+		}
+		srcTbl := filepath.Join(c.dir, "tables", mt.spec.Name)
+		dstTbl := filepath.Join(tmpDest, "tables", mt.spec.Name)
+		if err := copyTableSnapshotDir(srcTbl, dstTbl); err != nil {
+			return fmt.Errorf("copy table %s: %w", name, err)
+		}
+	}
+
+	catBytes, err := os.ReadFile(filepath.Join(c.dir, "catalog.json"))
+	if err == nil {
+		if err := fsutil.WriteFileAtomic(filepath.Join(tmpDest, "catalog.json"), catBytes, 0644); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	_ = os.RemoveAll(destDir)
+	if err := os.Rename(tmpDest, destDir); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func copyTableSnapshotDir(srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		base := d.Name()
+		// Skip runtime locks, temp files, and active WALs (tables were already flushed)
+		if base == "LOCK" || base == "CATALOG.LOCK" || strings.Contains(base, ".tmp") ||
+			strings.HasPrefix(base, "wal-") || strings.HasPrefix(base, "append-") ||
+			base == "wal.log" || base == "append.wal" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dstDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0755)
+		}
+		return copyFileSynced(path, target)
+	})
+}
+
+func copyFileSynced(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }

@@ -273,3 +273,42 @@ func TestSQLSchemaAlterTxAndJoin(t *testing.T) {
 		t.Fatalf("expected 2 rows from LEFT JOIN, got %+v err=%v", leftRes, err)
 	}
 }
+
+func TestLiveBackupAndRestore(t *testing.T) {
+	srcDir := t.TempDir()
+	cat, err := OpenCatalog(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.ExecAll(`
+		CREATE TABLE findings (id UINT64, pkg STRING, payload BYTES) WITH (mode='mutable', layout='hybrid');
+		CREATE TABLE audit (id UINT64, severity STRING, payload BYTES) WITH (mode='append_only', layout='columnar');
+		INSERT INTO findings (key, pkg, payload) VALUES ('k1', 'openssl', 'CVE-2024-0001');
+		INSERT INTO audit (key, severity, payload) VALUES ('e1', 'HIGH', 'audit event');
+	`); err != nil {
+		cat.Close()
+		t.Fatal(err)
+	}
+
+	backupDir := filepath.Join(t.TempDir(), "snapshot-backup")
+	if _, err := cat.Exec(`BACKUP TO '` + filepath.ToSlash(backupDir) + `'`); err != nil {
+		cat.Close()
+		t.Fatalf("BACKUP TO: %v", err)
+	}
+	_ = cat.Close()
+
+	restored, err := OpenCatalog(backupDir)
+	if err != nil {
+		t.Fatalf("OpenCatalog restored backup: %v", err)
+	}
+	defer restored.Close()
+
+	res1, err := restored.Exec(`SELECT pkg FROM findings WHERE pkg = 'openssl'`)
+	if err != nil || res1.Count != 1 {
+		t.Fatalf("expected 1 row in restored findings, got %+v err=%v", res1, err)
+	}
+	res2, err := restored.Exec(`VERIFY audit`)
+	if err != nil || res2.Verified == nil || !*res2.Verified {
+		t.Fatalf("expected VERIFY true on restored audit table, got %+v err=%v", res2, err)
+	}
+}

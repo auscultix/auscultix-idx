@@ -5,6 +5,7 @@ package connector
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"sort"
@@ -28,6 +29,8 @@ type Options struct {
 	ReapInterval time.Duration // default 30s
 	QueryTimeout time.Duration // default 0 (no forced timeout unless ctx has deadline)
 	AuthToken    string        // optional shared secret for HTTP & RPC authentication
+	TLSCertFile  string        // optional TLS certificate PEM path
+	TLSKeyFile   string        // optional TLS private key PEM path
 }
 
 type ConnectOptions struct {
@@ -36,6 +39,7 @@ type ConnectOptions struct {
 	ReadOnly     bool
 	DefaultTable string
 	AuthToken    string
+	TLSConfig    *tls.Config
 }
 
 type SessionOptions struct {

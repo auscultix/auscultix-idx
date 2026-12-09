@@ -190,6 +190,8 @@ func main() {
 		addr := fs.String("addr", ":8484", "HTTP listen address")
 		rpcAddr := fs.String("rpc-addr", ":8485", "Framed socket RPC listen address")
 		authToken := fs.String("auth-token", "", "optional shared auth token")
+		tlsCert := fs.String("tls-cert", "", "optional TLS certificate PEM path")
+		tlsKey := fs.String("tls-key", "", "optional TLS private key PEM path")
 		maxConns := fs.Int("max-conns", 64, "max concurrent pooled connections")
 		sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "session TTL")
 		_ = fs.Parse(args)
@@ -198,6 +200,8 @@ func main() {
 			MaxOpenConns: *maxConns,
 			SessionTTL:   *sessionTTL,
 			AuthToken:    *authToken,
+			TLSCertFile:  *tlsCert,
+			TLSKeyFile:   *tlsKey,
 		})
 		fatalIf(err)
 
@@ -225,10 +229,16 @@ func main() {
 			_ = connMgr.Close()
 		}()
 
-		fmt.Printf("auscultix-idx HTTP connector listening on %s (catalog=%s)\n", *addr, *dbDir)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Printf("auscultix-idx HTTP connector listening on %s (catalog=%s, tls=%v)\n", *addr, *dbDir, *tlsCert != "" && *tlsKey != "")
+		var serveErr error
+		if *tlsCert != "" && *tlsKey != "" {
+			serveErr = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+		} else {
+			serveErr = srv.ListenAndServe()
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
 			_ = connMgr.Close()
-			fatalIf(err)
+			fatalIf(serveErr)
 		}
 		_ = connMgr.Close()
 
