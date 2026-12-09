@@ -405,8 +405,12 @@ func extractIndexSeed(ex Expr) (string, bool) {
 				return val, true
 			}
 			return e.Col + ":" + val, true
-		case "CONTAINS", "MATCH":
+		case "CONTAINS":
 			if !strings.ContainsAny(val, " \t") {
+				return val, true
+			}
+		case "MATCH":
+			if val != "" {
 				return val, true
 			}
 		}
@@ -514,8 +518,28 @@ func evalExpr(d segment.Document, ex Expr) bool {
 			return compareValues(val, e.Val) >= 0
 		case "LIKE":
 			return matchLike(strings.ToLower(val), strings.ToLower(e.Val))
-		case "CONTAINS", "MATCH":
+		case "CONTAINS":
 			return strings.Contains(strings.ToLower(val), strings.ToLower(e.Val))
+		case "MATCH":
+			lv := strings.ToLower(val)
+			terms := strings.Fields(strings.ToLower(e.Val))
+			if len(terms) == 0 {
+				return false
+			}
+			for _, term := range terms {
+				if strings.HasPrefix(term, "-") {
+					neg := strings.TrimSuffix(strings.TrimPrefix(term, "-"), "*")
+					if neg != "" && strings.Contains(lv, neg) {
+						return false
+					}
+				} else {
+					pos := strings.TrimSuffix(term, "*")
+					if pos != "" && !strings.Contains(lv, pos) {
+						return false
+					}
+				}
+			}
+			return true
 		}
 	}
 	return false
