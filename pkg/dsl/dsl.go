@@ -297,7 +297,14 @@ func execSelect(target Target, s *SelectStmt) (*Result, error) {
 		}
 	}
 
-	cands, err := fetchCandidates(target, s.Where)
+	fetchLimit := 100000
+	if !hasAgg && !s.Distinct && len(s.OrderBy) == 0 && s.Limit > 0 {
+		// Only push down LIMIT directly if the WHERE clause is purely an index seed (no extra post-filter)
+		if ce, ok := s.Where.(*CompareExpr); ok && ce.Op == "MATCH" {
+			fetchLimit = s.Limit + s.Offset
+		}
+	}
+	cands, err := fetchCandidatesLimit(target, s.Where, fetchLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -348,6 +355,10 @@ func execSelect(target Target, s *SelectStmt) (*Result, error) {
 }
 
 func fetchCandidates(target Target, where Expr) ([]segment.Document, error) {
+	return fetchCandidatesLimit(target, where, 100000)
+}
+
+func fetchCandidatesLimit(target Target, where Expr, limit int) ([]segment.Document, error) {
 	if ce, ok := where.(*CompareExpr); ok && ce.Op == "=" {
 		if ce.Col == "key" && !target.IsAppendOnly() {
 			d, found, err := target.GetByKey(ce.Val)
@@ -369,7 +380,7 @@ func fetchCandidates(target Target, where Expr) ([]segment.Document, error) {
 	}
 
 	if idxQ, ok := extractIndexSeed(where); ok && idxQ != "" {
-		hits, err := target.Search(idxQ, 100000, true)
+		hits, err := target.Search(idxQ, limit, true)
 		if err != nil {
 			return nil, err
 		}

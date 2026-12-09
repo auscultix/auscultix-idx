@@ -685,14 +685,50 @@ func (s *Store) Search(query string, limit int, loadPayload bool) ([]SearchHit, 
 	}
 
 	hits := make([]SearchHit, 0, len(result))
+	if !loadPayload {
+		for _, e := range result {
+			hits = append(hits, SearchHit{DocID: e.DocID, Score: e.Freq})
+		}
+		return hits, nil
+	}
+
+	docMap := make(map[uint64]*segment.Document, len(result))
+	var needIDs []uint64
+	for _, e := range result {
+		if s.memDead[e.DocID] {
+			continue
+		}
+		if d, ok := s.memDocs[e.DocID]; ok {
+			cp := d
+			docMap[e.DocID] = &cp
+		} else {
+			needIDs = append(needIDs, e.DocID)
+		}
+	}
+	for i := len(s.segments) - 1; i >= 0 && len(needIDs) > 0; i-- {
+		batch, err := s.segments[i].GetDocsBatch(needIDs)
+		if err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		rem := needIDs[:0]
+		for _, id := range needIDs {
+			if d, ok := batch[id]; ok {
+				docMap[id] = d
+			} else {
+				rem = append(rem, id)
+			}
+		}
+		needIDs = rem
+	}
 	for _, e := range result {
 		hit := SearchHit{DocID: e.DocID, Score: e.Freq}
-		if loadPayload {
-			if d, ok, _ := s.getLocked(e.DocID); ok {
-				hit.Key = d.Key
-				hit.Fields = d.Fields
-				hit.Payload = d.Payload
-			}
+		if d, ok := docMap[e.DocID]; ok {
+			hit.Key = d.Key
+			hit.Fields = d.Fields
+			hit.Payload = d.Payload
 		}
 		hits = append(hits, hit)
 	}

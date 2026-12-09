@@ -4,7 +4,6 @@ package posting
 
 import (
 	"encoding/binary"
-	"sort"
 )
 
 const BlockSize = 128
@@ -104,29 +103,47 @@ func Decode(data []byte) []Entry {
 }
 
 // Intersect returns entries present in both sorted slices a and b (AND), summing frequencies.
+// Uses exponential galloping + binary search for O(min(N,M) * log(max(N,M)/min(N,M))) performance.
 func Intersect(a, b []Entry) []Entry {
 	if len(a) == 0 || len(b) == 0 {
 		return nil
 	}
-	// Put smaller slice first for galloping
 	if len(a) > len(b) {
 		a, b = b, a
 	}
 	out := make([]Entry, 0, len(a)/2+1)
 	j := 0
+	nb := len(b)
 	for _, ea := range a {
-		if j >= len(b) {
+		if j >= nb {
 			break
 		}
-		if b[j].DocID < ea.DocID {
-			// Galloping / binary search jump when b is much larger
-			idx := sort.Search(len(b)-j, func(k int) bool {
-				return b[j+k].DocID >= ea.DocID
-			})
-			j += idx
+		target := ea.DocID
+		if b[j].DocID < target {
+			// Exponential gallop forward from j
+			step := 1
+			lo := j
+			for j+step < nb && b[j+step].DocID < target {
+				lo = j + step
+				step <<= 1
+			}
+			hi := j + step
+			if hi > nb {
+				hi = nb
+			}
+			// Binary search in [lo, hi)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if b[mid].DocID < target {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			j = lo
 		}
-		if j < len(b) && b[j].DocID == ea.DocID {
-			out = append(out, Entry{DocID: ea.DocID, Freq: ea.Freq + b[j].Freq})
+		if j < nb && b[j].DocID == target {
+			out = append(out, Entry{DocID: target, Freq: ea.Freq + b[j].Freq})
 			j++
 		}
 	}

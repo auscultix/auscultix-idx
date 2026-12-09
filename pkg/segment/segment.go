@@ -728,6 +728,92 @@ func (r *Reader) GetDoc(docID uint64) (*Document, bool, error) {
 	return nil, false, nil
 }
 
+// GetDocsBatch retrieves multiple documents in a single pass, decompressing each
+// shared 32KB Zstd block at most once instead of once per hit.
+func (r *Reader) GetDocsBatch(docIDs []uint64) (map[uint64]*Document, error) {
+	if r.docsF == nil || len(docIDs) == 0 || len(r.Docs) == 0 {
+		return nil, nil
+	}
+	type blkReq struct {
+		loc docLoc
+	}
+	byBlock := make(map[uint64][]docLoc, len(docIDs))
+	blockOrder := make([]uint64, 0, len(docIDs))
+	for _, id := range docIDs {
+		if r.IsDeleted(id) {
+			continue
+		}
+		idx := sort.Search(len(r.Docs), func(i int) bool {
+			return r.Docs[i].DocID >= id
+		})
+		if idx >= len(r.Docs) || r.Docs[idx].DocID != id {
+			continue
+		}
+		loc := r.Docs[idx]
+		if _, seen := byBlock[loc.BlockOffset]; !seen {
+			blockOrder = append(blockOrder, loc.BlockOffset)
+		}
+		byBlock[loc.BlockOffset] = append(byBlock[loc.BlockOffset], loc)
+	}
+
+	out := make(map[uint64]*Document, len(docIDs))
+	var compBuf, rawBuf []byte
+	for _, off := range blockOrder {
+		reqs := byBlock[off]
+		blkLen := reqs[0].BlockLen
+		if cap(compBuf) < int(blkLen) {
+			compBuf = make([]byte, blkLen)
+		} else {
+			compBuf = compBuf[:blkLen]
+		}
+		if _, err := r.docsF.ReadAt(compBuf, int64(off)); err != nil {
+			return nil, err
+		}
+		var err error
+		rawBuf, err = r.zstdDec.DecodeAll(compBuf, rawBuf[:0])
+		if err != nil {
+			return nil, fmt.Errorf("zstd decode: %w", err)
+		}
+
+		wantIdx := make(map[uint16]bool, len(reqs))
+		var maxIdx uint16
+		for _, req := range reqs {
+			wantIdx[req.IndexInBlk] = true
+			if req.IndexInBlk > maxIdx {
+				maxIdx = req.IndexInBlk
+			}
+		}
+
+		pos := 0
+		for i := uint16(0); i <= maxIdx && pos+14 <= len(rawBuf); i++ {
+			id := binary.LittleEndian.Uint64(rawBuf[pos : pos+8])
+			pLen := int(binary.LittleEndian.Uint32(rawBuf[pos+8 : pos+12]))
+			mLen := int(binary.LittleEndian.Uint16(rawBuf[pos+12 : pos+14]))
+			pos += 14
+			if pos+pLen+mLen > len(rawBuf) {
+				break
+			}
+			if wantIdx[i] && !r.IsDeleted(id) {
+				payload := append([]byte(nil), rawBuf[pos:pos+pLen]...)
+				doc := &Document{ID: id, Payload: payload}
+				if mLen > 0 {
+					var metaObj struct {
+						Key    string            `json:"k"`
+						Fields map[string]string `json:"f"`
+					}
+					if json.Unmarshal(rawBuf[pos+pLen:pos+pLen+mLen], &metaObj) == nil {
+						doc.Key = metaObj.Key
+						doc.Fields = metaObj.Fields
+					}
+				}
+				out[id] = doc
+			}
+			pos += pLen + mLen
+		}
+	}
+	return out, nil
+}
+
 // FindDocIDByKey searches Keys by KeyHash and verifies exact key match to handle hash collisions.
 func (r *Reader) FindDocIDByKey(key string) (uint64, bool, error) {
 	if key == "" || len(r.Keys) == 0 {
