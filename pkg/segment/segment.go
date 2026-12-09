@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"auscultix-idx/pkg/bloom"
 	"auscultix-idx/pkg/columnar"
@@ -69,17 +71,20 @@ type keyLoc struct {
 }
 
 type Reader struct {
-	Dir     string
-	Meta    Meta
-	Bloom   *bloom.Filter
-	Terms   []termEntry
-	Docs    []docLoc
-	Keys    []keyLoc
-	Dead    map[uint64]bool
-	Cols    *columnar.Reader
-	postF   *os.File
-	docsF   *os.File
-	zstdDec *zstd.Decoder
+	Dir      string
+	Meta     Meta
+	Bloom    *bloom.Filter
+	Terms    []termEntry
+	Docs     []docLoc
+	Keys     []keyLoc
+	Dead     map[uint64]bool
+	Cols     *columnar.Reader
+	postF    *os.File
+	docsF    *os.File
+	zstdDec  *zstd.Decoder
+	deadMu   sync.RWMutex
+	refs     atomic.Int32
+	obsolete atomic.Bool
 }
 
 func HashKey(key string) uint64 {
@@ -512,7 +517,7 @@ func Open(dir string) (*Reader, error) {
 		colsReader, _ = columnar.Open(dir)
 	}
 
-	return &Reader{
+	r := &Reader{
 		Dir:     dir,
 		Meta:    meta,
 		Bloom:   bf,
@@ -524,22 +529,84 @@ func Open(dir string) (*Reader, error) {
 		postF:   postF,
 		docsF:   docsF,
 		zstdDec: dec,
-	}, nil
+	}
+	r.refs.Store(1)
+	return r, nil
 }
 
-func (r *Reader) Close() {
+// Acquire increments the reference count if the segment has not been closed yet.
+// Callers must pair a successful Acquire with Release.
+func (r *Reader) Acquire() bool {
+	if r == nil {
+		return false
+	}
+	for {
+		cur := r.refs.Load()
+		if cur <= 0 {
+			return false
+		}
+		if r.refs.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+// MarkObsolete marks this segment directory to be deleted once all active readers release it.
+func (r *Reader) MarkObsolete() {
+	if r != nil {
+		r.obsolete.Store(true)
+	}
+}
+
+// Release decrements the reference count and closes underlying file handles (and removes
+// the directory if marked obsolete) when the last reference is dropped.
+func (r *Reader) Release() {
+	if r == nil {
+		return
+	}
+	if r.refs.Add(-1) != 0 {
+		return
+	}
 	if r.Cols != nil {
 		r.Cols.Close()
+		r.Cols = nil
 	}
 	if r.postF != nil {
 		_ = r.postF.Close()
+		r.postF = nil
 	}
 	if r.docsF != nil {
 		_ = r.docsF.Close()
+		r.docsF = nil
 	}
 	if r.zstdDec != nil {
 		r.zstdDec.Close()
+		r.zstdDec = nil
 	}
+	if r.obsolete.Load() && r.Dir != "" {
+		_ = os.RemoveAll(r.Dir)
+	}
+}
+
+// Close drops the owner's initial reference to the segment.
+func (r *Reader) Close() {
+	r.Release()
+}
+
+// IsDeleted returns true if docID has been tombstoned in this segment.
+func (r *Reader) IsDeleted(docID uint64) bool {
+	r.deadMu.RLock()
+	dead := r.Dead[docID]
+	r.deadMu.RUnlock()
+	return dead
+}
+
+// DeadCount returns the number of tombstoned documents in this segment.
+func (r *Reader) DeadCount() int {
+	r.deadMu.RLock()
+	n := len(r.Dead)
+	r.deadMu.RUnlock()
+	return n
 }
 
 // LookupTerm checks Bloom filter first, then binary-searches Terms and decodes the posting list.
@@ -562,7 +629,9 @@ func (r *Reader) LookupTerm(term string) ([]posting.Entry, error) {
 		return nil, err
 	}
 	entries := posting.Decode(buf)
+	r.deadMu.RLock()
 	if len(r.Dead) == 0 {
+		r.deadMu.RUnlock()
 		return entries, nil
 	}
 	live := entries[:0]
@@ -571,6 +640,7 @@ func (r *Reader) LookupTerm(term string) ([]posting.Entry, error) {
 			live = append(live, e)
 		}
 	}
+	r.deadMu.RUnlock()
 	return live, nil
 }
 
@@ -591,7 +661,9 @@ func (r *Reader) LookupPrefix(prefix string) ([]posting.Entry, error) {
 		}
 		acc = posting.Union(acc, posting.Decode(buf))
 	}
+	r.deadMu.RLock()
 	if len(r.Dead) == 0 {
+		r.deadMu.RUnlock()
 		return acc, nil
 	}
 	live := acc[:0]
@@ -600,12 +672,13 @@ func (r *Reader) LookupPrefix(prefix string) ([]posting.Entry, error) {
 			live = append(live, e)
 		}
 	}
+	r.deadMu.RUnlock()
 	return live, nil
 }
 
 // GetDoc binary-searches docidx.dat and decompresses only the single Zstd block holding docID.
 func (r *Reader) GetDoc(docID uint64) (*Document, bool, error) {
-	if r.Dead[docID] || r.docsF == nil {
+	if r.IsDeleted(docID) || r.docsF == nil {
 		return nil, false, nil
 	}
 	idx := sort.Search(len(r.Docs), func(i int) bool {
@@ -666,7 +739,7 @@ func (r *Reader) FindDocIDByKey(key string) (uint64, bool, error) {
 	})
 	for i := idx; i < len(r.Keys) && r.Keys[i].KeyHash == kh; i++ {
 		did := r.Keys[i].DocID
-		if r.Dead[did] {
+		if r.IsDeleted(did) {
 			continue
 		}
 		d, ok, err := r.GetDoc(did)
@@ -690,19 +763,26 @@ func (r *Reader) HasDoc(docID uint64) bool {
 
 // MarkDeleted appends a CRC32-protected tombstone record to tombstones.bin for lazy purge on Compaction.
 func (r *Reader) MarkDeleted(docID uint64) error {
-	if r.Dead[docID] || !r.HasDoc(docID) {
+	if !r.HasDoc(docID) {
+		return nil
+	}
+	r.deadMu.Lock()
+	if r.Dead[docID] {
+		r.deadMu.Unlock()
 		return nil
 	}
 	r.Dead[docID] = true
 	f, err := os.OpenFile(filepath.Join(r.Dir, "tombstones.bin"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
+		r.deadMu.Unlock()
 		return err
 	}
-	defer f.Close()
 	var buf [12]byte
 	binary.LittleEndian.PutUint64(buf[0:8], docID)
 	binary.LittleEndian.PutUint32(buf[8:12], crc32.ChecksumIEEE(buf[0:8]))
 	_, err = f.Write(buf[:])
+	_ = f.Close()
+	r.deadMu.Unlock()
 	return err
 }
 
@@ -766,7 +846,7 @@ func (r *Reader) AllLiveDocs() ([]Document, error) {
 			if pos+pLen+mLen > len(raw) {
 				break
 			}
-			if !r.Dead[id] {
+			if !r.IsDeleted(id) {
 				doc := Document{ID: id, Payload: append([]byte(nil), raw[pos:pos+pLen]...)}
 				if mLen > 0 {
 					var metaObj struct {
@@ -798,7 +878,7 @@ func (r *Reader) allLiveDocsFromColumnar() ([]Document, error) {
 		}
 	}
 	for i, loc := range r.Docs {
-		if r.Dead[loc.DocID] {
+		if r.IsDeleted(loc.DocID) {
 			continue
 		}
 		fields := make(map[string]string, len(colCache))

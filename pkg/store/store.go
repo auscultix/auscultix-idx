@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/posting"
@@ -35,9 +36,10 @@ type Manifest struct {
 }
 
 type Options struct {
-	FlushThresholdDocs int
-	Layout             segment.Layout
-	SyncPolicy         fsutil.SyncPolicy
+	FlushThresholdDocs  int
+	Layout              segment.Layout
+	SyncPolicy          fsutil.SyncPolicy
+	AutoCompactSegments int
 }
 
 type Stats struct {
@@ -60,19 +62,23 @@ type SearchHit struct {
 }
 
 type Store struct {
-	mu       sync.RWMutex
-	dir      string
-	opts     Options
-	lock     *fsutil.Lock
-	walF     *os.File
-	walSeq   int
-	nextID   uint64
-	memDocs  map[uint64]segment.Document
-	memIndex map[string][]posting.Entry
-	memDead  map[uint64]bool
-	memKeys  map[string]uint64
-	segments []*segment.Reader
-	segSeq   int
+	mu         sync.RWMutex
+	compactMu  sync.Mutex
+	compactWg  sync.WaitGroup
+	compacting atomic.Bool
+	closed     atomic.Bool
+	dir        string
+	opts       Options
+	lock       *fsutil.Lock
+	walF       *os.File
+	walSeq     int
+	nextID     uint64
+	memDocs    map[uint64]segment.Document
+	memIndex   map[string][]posting.Entry
+	memDead    map[uint64]bool
+	memKeys    map[string]uint64
+	segments   []*segment.Reader
+	segSeq     int
 }
 
 func Open(dir string, opts Options) (*Store, error) {
@@ -254,6 +260,9 @@ func (s *Store) writeManifestLocked() error {
 }
 
 func (s *Store) Close() error {
+	s.closed.Store(true)
+	s.compactWg.Wait()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.walF != nil {
@@ -430,36 +439,86 @@ func (s *Store) flushLocked() error {
 	s.walF = wf
 	_ = os.Remove(filepath.Join(s.dir, "wal.log"))
 	_ = os.Remove(filepath.Join(s.dir, fmt.Sprintf("wal-%06d.log", prevWalSeq)))
+	if s.opts.AutoCompactSegments > 0 && len(s.segments) >= s.opts.AutoCompactSegments {
+		s.TriggerCompact()
+	}
 	return nil
+}
+
+// TriggerCompact starts a non-blocking background compaction of existing immutable segments.
+func (s *Store) TriggerCompact() {
+	if s.closed.Load() || !s.compacting.CompareAndSwap(false, true) {
+		return
+	}
+	s.compactWg.Add(1)
+	go func() {
+		defer s.compactWg.Done()
+		defer s.compacting.Store(false)
+		_ = s.compactSegments(false)
+	}()
 }
 
 // Compact flushes MemTable and merges all immutable segments into one compacted segment,
 // purging deleted tombstones and maximizing Zstd compression across the entire dataset.
 func (s *Store) Compact() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.compactSegments(true)
+}
 
-	if err := s.flushLocked(); err != nil {
-		return err
+func (s *Store) compactSegments(flushFirst bool) error {
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return nil
+	}
+	if flushFirst {
+		if err := s.flushLocked(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
 	}
 	if len(s.segments) == 0 {
+		s.mu.Unlock()
 		return nil
 	}
-	if len(s.segments) == 1 && len(s.segments[0].Dead) == 0 {
+	if len(s.segments) == 1 && s.segments[0].DeadCount() == 0 {
+		s.mu.Unlock()
 		return nil
+	}
+
+	targetSegs := make([]*segment.Reader, 0, len(s.segments))
+	for _, seg := range s.segments {
+		if seg.Acquire() {
+			targetSegs = append(targetSegs, seg)
+		}
+	}
+	targetCount := len(targetSegs)
+	s.segSeq++
+	newID := fmt.Sprintf("seg-%06d", s.segSeq)
+	newDir := filepath.Join(s.dir, "segments", newID)
+	layout := s.opts.Layout
+	s.mu.Unlock()
+
+	releaseAcquired := func() {
+		for _, seg := range targetSegs {
+			seg.Release()
+		}
 	}
 
 	var allDocs []segment.Document
-	for _, r := range s.segments {
+	for _, r := range targetSegs {
 		live, err := r.AllLiveDocs()
 		if err != nil {
+			releaseAcquired()
 			return err
 		}
 		allDocs = append(allDocs, live...)
 	}
 
 	inverted := map[string][]posting.Entry{}
-	if s.opts.Layout != segment.LayoutColumnar {
+	if layout != segment.LayoutColumnar {
 		for _, d := range allDocs {
 			for tok, freq := range tokenizer.Tokenize(d.Payload, d.Fields) {
 				inverted[tok] = append(inverted[tok], posting.Entry{DocID: d.ID, Freq: freq})
@@ -467,28 +526,49 @@ func (s *Store) Compact() error {
 		}
 	}
 
-	s.segSeq++
-	newID := fmt.Sprintf("seg-%06d", s.segSeq)
-	newDir := filepath.Join(s.dir, "segments", newID)
-	if _, err := segment.WriteWithOptions(newDir, newID, allDocs, inverted, s.opts.Layout); err != nil {
+	if _, err := segment.WriteWithOptions(newDir, newID, allDocs, inverted, layout); err != nil {
+		releaseAcquired()
 		return err
 	}
 	newReader, err := segment.Open(newDir)
 	if err != nil {
+		releaseAcquired()
 		return err
 	}
 
-	oldSegs := s.segments
-	s.segments = []*segment.Reader{newReader}
+	s.mu.Lock()
+	// Propagate any deletes that occurred while compaction was running outside s.mu
+	for _, d := range allDocs {
+		deleted := s.memDead[d.ID]
+		if !deleted {
+			for _, old := range targetSegs {
+				if old.IsDeleted(d.ID) {
+					deleted = true
+					break
+				}
+			}
+		}
+		if deleted {
+			_ = newReader.MarkDeleted(d.ID)
+		}
+	}
+	oldPrefix := s.segments[:targetCount]
+	tailSegs := append([]*segment.Reader(nil), s.segments[targetCount:]...)
+	s.segments = append([]*segment.Reader{newReader}, tailSegs...)
 	if err := s.writeManifestLocked(); err != nil {
-		s.segments = oldSegs
+		s.segments = append(append([]*segment.Reader(nil), oldPrefix...), tailSegs...)
+		s.mu.Unlock()
+		newReader.MarkObsolete()
 		newReader.Close()
+		releaseAcquired()
 		return err
 	}
-	for _, old := range oldSegs {
-		oldDir := old.Dir
-		old.Close()
-		_ = os.RemoveAll(oldDir)
+	s.mu.Unlock()
+
+	for _, old := range targetSegs {
+		old.MarkObsolete()
+		old.Release() // drop acquisition from compactSegments
+		old.Close()   // drop Store's ownership reference
 	}
 	return nil
 }
@@ -627,7 +707,12 @@ func (s *Store) AllDocs() ([]segment.Document, error) {
 func (s *Store) SegmentsSnapshot() ([]*segment.Reader, int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cp := append([]*segment.Reader(nil), s.segments...)
+	cp := make([]*segment.Reader, 0, len(s.segments))
+	for _, seg := range s.segments {
+		if seg.Acquire() {
+			cp = append(cp, seg)
+		}
+	}
 	return cp, len(s.memDocs)
 }
 
@@ -704,7 +789,7 @@ func (s *Store) Stats() Stats {
 		st.RawBytes += int64(len(d.Payload))
 	}
 	for _, seg := range s.segments {
-		st.TotalDocs += seg.Meta.DocCount - len(seg.Dead)
+		st.TotalDocs += seg.Meta.DocCount - seg.DeadCount()
 		st.TotalTerms += seg.Meta.TermCount
 		st.RawBytes += seg.Meta.RawBytes
 		st.CompressedBytes += seg.Meta.CompressedBytes

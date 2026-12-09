@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -227,5 +228,78 @@ func TestStoreWALTailRecoveryAndSegmentCRC(t *testing.T) {
 	}
 	if _, err := Open(dir, Options{}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("expected checksum mismatch error on corrupted segment, got: %v", err)
+	}
+}
+
+func TestSegmentRefCountDeferredDeletionAndBackgroundCompact(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir, Options{
+		FlushThresholdDocs:  2,
+		AutoCompactSegments: 3,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	for i := 1; i <= 4; i++ {
+		if _, err := st.Put(fmt.Sprintf("k%d", i), []byte(fmt.Sprintf("payload %d", i)), nil); err != nil {
+			st.Close()
+			t.Fatal(err)
+		}
+	}
+
+	// Hold an active reader snapshot across Compact()
+	snap, _ := st.SegmentsSnapshot()
+	if len(snap) == 0 {
+		st.Close()
+		t.Fatalf("expected non-empty snapshot")
+	}
+	heldDirs := make([]string, len(snap))
+	for i, seg := range snap {
+		heldDirs[i] = seg.Dir
+	}
+
+	if _, err := st.Put("k5", []byte("payload 5"), nil); err != nil {
+		for _, seg := range snap {
+			seg.Release()
+		}
+		st.Close()
+		t.Fatal(err)
+	}
+	if err := st.Compact(); err != nil {
+		for _, seg := range snap {
+			seg.Release()
+		}
+		st.Close()
+		t.Fatal(err)
+	}
+
+	// While snapshot is held, old segment directories must remain readable on Windows
+	for _, seg := range snap {
+		if _, err := seg.AllLiveDocs(); err != nil {
+			t.Fatalf("expected held snapshot segment %s to remain readable during Compact: %v", seg.Dir, err)
+		}
+	}
+
+	// Release snapshot -> deferred deletion must now remove obsolete dirs
+	for _, seg := range snap {
+		seg.Release()
+	}
+	for _, d := range heldDirs {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Fatalf("expected obsolete segment %s to be deleted after final Release()", d)
+		}
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer st2.Close()
+	if stats := st2.Stats(); stats.TotalDocs != 5 || stats.SegmentCount != 1 {
+		t.Fatalf("expected 5 docs in 1 compacted segment, got %+v", stats)
 	}
 }

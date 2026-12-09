@@ -109,6 +109,11 @@ type aggAccum struct {
 
 func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool) {
 	segs, memCount := target.SegmentsSnapshot()
+	defer func() {
+		for _, seg := range segs {
+			seg.Release()
+		}
+	}()
 	if memCount > 0 || len(segs) == 0 {
 		return nil, false
 	}
