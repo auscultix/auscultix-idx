@@ -18,13 +18,14 @@ import (
 )
 
 type Result struct {
-	Command  string           `json:"command"`
-	TookMs   float64          `json:"tookMs"`
-	Affected int              `json:"affected,omitempty"`
-	Count    int              `json:"count,omitempty"`
-	Verified *bool            `json:"verified,omitempty"`
-	Stats    *store.Stats     `json:"stats,omitempty"`
-	Rows     []map[string]any `json:"rows,omitempty"`
+	Command      string           `json:"command"`
+	TookMs       float64          `json:"tookMs"`
+	Affected     int              `json:"affected,omitempty"`
+	LastInsertID uint64           `json:"lastInsertId,omitempty"`
+	Count        int              `json:"count,omitempty"`
+	Verified     *bool            `json:"verified,omitempty"`
+	Stats        *store.Stats     `json:"stats,omitempty"`
+	Rows         []map[string]any `json:"rows,omitempty"`
 }
 
 // Target abstracts Mutable (*store.Store) and Append-Only (*appendlog.Log) engines.
@@ -94,7 +95,12 @@ func (a AppendTarget) Stats() store.Stats                   { return a.L.Stats()
 
 // Exec parses and executes a single SQL statement against target.
 func Exec(target Target, sql string) (*Result, error) {
-	results, err := ExecAll(target, sql)
+	return ExecParams(target, sql)
+}
+
+// ExecParams parses and executes a single SQL statement with bound parameters (? or $1).
+func ExecParams(target Target, sql string, params ...any) (*Result, error) {
+	results, err := ExecAllCtxParams(context.Background(), target, sql, params)
 	if err != nil {
 		return nil, err
 	}
@@ -106,15 +112,20 @@ func Exec(target Target, sql string) (*Result, error) {
 
 // ExecAll parses and executes one or more semicolon-separated SQL statements.
 func ExecAll(target Target, sql string) ([]*Result, error) {
-	return ExecAllCtx(context.Background(), target, sql)
+	return ExecAllCtxParams(context.Background(), target, sql, nil)
 }
 
 // ExecAllCtx parses and executes one or more semicolon-separated SQL statements with cancellation support.
 func ExecAllCtx(ctx context.Context, target Target, sql string) ([]*Result, error) {
+	return ExecAllCtxParams(ctx, target, sql, nil)
+}
+
+// ExecAllCtxParams parses and executes statements with bound parameters (? or $1) and cancellation support.
+func ExecAllCtxParams(ctx context.Context, target Target, sql string, params []any) ([]*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	stmts, err := parseStatements(sql)
+	stmts, err := parseStatementsParams(sql, params)
 	if err != nil {
 		return nil, err
 	}
@@ -279,6 +290,10 @@ func execDelete(target Target, s *DeleteStmt) (*Result, error) {
 }
 
 func execSelect(target Target, s *SelectStmt) (*Result, error) {
+	return execSelectWithTypes(target, s, nil)
+}
+
+func execSelectWithTypes(target Target, s *SelectStmt, colTypes map[string]string) (*Result, error) {
 	hasAgg := len(s.GroupBy) > 0
 	for _, it := range s.Items {
 		if it.Func != "" {
@@ -297,9 +312,9 @@ func execSelect(target Target, s *SelectStmt) (*Result, error) {
 		}
 	}
 
-	fetchLimit := 100000
+	fetchLimit := -1 // unlimited unless pushed down
 	if !hasAgg && !s.Distinct && len(s.OrderBy) == 0 && s.Limit > 0 {
-		// Only push down LIMIT directly if the WHERE clause is purely an index seed (no extra post-filter)
+		// Only push down LIMIT directly if the WHERE clause is purely a MATCH index query
 		if ce, ok := s.Where.(*CompareExpr); ok && ce.Op == "MATCH" {
 			fetchLimit = s.Limit + s.Offset
 		}
@@ -335,7 +350,7 @@ func execSelect(target Target, s *SelectStmt) (*Result, error) {
 		rows = make([]map[string]any, 0, len(matched))
 		seenDistinct := map[string]bool{}
 		for _, d := range matched {
-			row := projectDoc(&d, s.Items)
+			row := projectDoc(&d, s.Items, colTypes)
 			if s.Distinct {
 				b, _ := json.Marshal(row)
 				if seenDistinct[string(b)] {
@@ -355,7 +370,7 @@ func execSelect(target Target, s *SelectStmt) (*Result, error) {
 }
 
 func fetchCandidates(target Target, where Expr) ([]segment.Document, error) {
-	return fetchCandidatesLimit(target, where, 100000)
+	return fetchCandidatesLimit(target, where, -1)
 }
 
 func fetchCandidatesLimit(target Target, where Expr, limit int) ([]segment.Document, error) {
@@ -409,7 +424,7 @@ func extractIndexSeed(ex Expr) (string, bool) {
 		val := strings.ToLower(strings.TrimSpace(e.Val))
 		switch e.Op {
 		case "=":
-			if strings.ContainsAny(val, " \t") {
+			if len(val) < 2 || strings.ContainsAny(val, " \t/\\:.-_") {
 				return "", false
 			}
 			if e.Col == "payload" || e.Col == "text" {
@@ -445,12 +460,12 @@ func extractIndexSeed(ex Expr) (string, bool) {
 
 func docField(d segment.Document, col string) (string, bool) {
 	switch col {
-	case "doc_id", "id":
+	case "doc_id":
 		return strconv.FormatUint(d.ID, 10), true
 	case "key":
 		return d.Key, d.Key != ""
 	case "payload":
-		return string(d.Payload), len(d.Payload) > 0
+		return string(d.Payload), d.Payload != nil
 	default:
 		if d.Fields != nil {
 			if v, ok := d.Fields[col]; ok {
@@ -516,9 +531,9 @@ func evalExpr(d segment.Document, ex Expr) bool {
 		}
 		switch e.Op {
 		case "=":
-			return strings.EqualFold(val, e.Val)
+			return val == e.Val
 		case "!=", "<>":
-			return !strings.EqualFold(val, e.Val)
+			return val != e.Val
 		case "<":
 			return compareValues(val, e.Val) < 0
 		case "<=":
@@ -621,15 +636,40 @@ func sortDocs(docs []segment.Document, order []OrderItem) {
 	})
 }
 
-func projectDoc(d *segment.Document, items []SelectItem) map[string]any {
-	if len(items) == 0 || (len(items) == 1 && items[0].Col == "*" && items[0].Func == "") {
-		row := map[string]any{
-			"doc_id":  d.ID,
-			"key":     d.Key,
-			"payload": string(d.Payload),
+func castFieldValue(v string, typ string) any {
+	switch strings.ToUpper(typ) {
+	case "UINT64", "UINT":
+		if u, err := strconv.ParseUint(v, 10, 64); err == nil {
+			return u
 		}
-		if len(d.Fields) > 0 {
-			row["fields"] = d.Fields
+	case "INT64", "INT", "INTEGER":
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n
+		}
+	case "FLOAT64", "FLOAT", "DOUBLE", "REAL":
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	case "BOOL", "BOOLEAN":
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	return v
+}
+
+func projectDoc(d *segment.Document, items []SelectItem, colTypes map[string]string) map[string]any {
+	if len(items) == 0 || (len(items) == 1 && items[0].Col == "*" && items[0].Func == "") {
+		row := make(map[string]any, len(d.Fields)+3)
+		for k, v := range d.Fields {
+			row[k] = castFieldValue(v, colTypes[k])
+		}
+		row["doc_id"] = d.ID
+		if d.Key != "" {
+			row["key"] = d.Key
+		}
+		if d.Payload != nil {
+			row["payload"] = string(d.Payload)
 		}
 		return row
 	}
@@ -642,10 +682,10 @@ func projectDoc(d *segment.Document, items []SelectItem) map[string]any {
 		v, ok := docField(*d, it.Col)
 		if !ok {
 			row[name] = nil
-		} else if it.Col == "doc_id" || it.Col == "id" {
+		} else if it.Col == "doc_id" {
 			row[name] = d.ID
 		} else {
-			row[name] = v
+			row[name] = castFieldValue(v, colTypes[it.Col])
 		}
 	}
 	return row

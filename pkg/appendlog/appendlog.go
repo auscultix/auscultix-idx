@@ -371,7 +371,7 @@ func (l *Log) Search(query string, limit int, loadPayload bool) ([]store.SearchH
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	if limit <= 0 {
+	if limit == 0 {
 		limit = 50
 	}
 	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
@@ -454,7 +454,7 @@ func (l *Log) Search(query string, limit int, loadPayload bool) ([]store.SearchH
 		return result[i].DocID > result[j].DocID // newest first for append logs
 	})
 
-	if len(result) > limit {
+	if limit > 0 && len(result) > limit {
 		result = result[:limit]
 	}
 

@@ -702,7 +702,7 @@ func (s *Store) Search(query string, limit int, loadPayload bool) ([]SearchHit, 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if limit <= 0 {
+	if limit == 0 {
 		limit = 50
 	}
 	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
@@ -762,7 +762,7 @@ func (s *Store) Search(query string, limit int, loadPayload bool) ([]SearchHit, 
 		return result[i].DocID < result[j].DocID
 	})
 
-	if len(result) > limit {
+	if limit > 0 && len(result) > limit {
 		result = result[:limit]
 	}
 

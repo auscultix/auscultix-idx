@@ -31,11 +31,6 @@ func lex(s string) ([]token, error) {
 			var b strings.Builder
 			closed := false
 			for i < len(s) {
-				if s[i] == '\\' && i+1 < len(s) {
-					b.WriteByte(s[i+1])
-					i += 2
-					continue
-				}
 				if s[i] == q {
 					if i+1 < len(s) && s[i+1] == q {
 						b.WriteByte(q)
@@ -62,6 +57,20 @@ func lex(s string) ([]token, error) {
 				i += 2
 				continue
 			}
+		}
+		if ch == '?' {
+			out = append(out, token{kind: "param", val: "?"})
+			i++
+			continue
+		}
+		if ch == '$' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
+			start := i + 1
+			i++
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			out = append(out, token{kind: "param", val: s[start:i]})
+			continue
 		}
 		if strings.ContainsRune("(),=*;<>.", rune(ch)) {
 			out = append(out, token{kind: "sym", val: string(ch)})
@@ -180,10 +189,13 @@ type SelectStmt struct {
 }
 
 type InsertStmt struct {
-	Command string // INSERT | UPSERT | APPEND
-	Table   string
-	Cols    []string
-	Rows    [][]string
+	Command        string // INSERT | UPSERT | APPEND
+	ConflictPolicy string // "" | "REPLACE" | "IGNORE" | "UPDATE"
+	ConflictCols   []string
+	ConflictSets   map[string]string
+	Table          string
+	Cols           []string
+	Rows           [][]string
 }
 
 type UpdateStmt struct {
@@ -211,10 +223,20 @@ type CreateTableStmt struct {
 	Table       string            `json:"table"`
 	IfNotExists bool              `json:"ifNotExists,omitempty"`
 	Columns     []ColumnDef       `json:"columns,omitempty"`
+	AutoIncCol  string            `json:"autoIncCol,omitempty"`
+	PrimaryKey  []string          `json:"primaryKey,omitempty"`
+	UniqueKeys  [][]string        `json:"uniqueKeys,omitempty"`
 	Mode        string            `json:"mode"`   // "mutable" | "append_only"
 	Layout      string            `json:"layout"` // "hybrid" | "row" | "columnar"
 	Sync        string            `json:"sync,omitempty"` // "never" | "batch" | "always"
 	Options     map[string]string `json:"options,omitempty"`
+}
+
+type CreateIndexStmt struct {
+	Name        string
+	Table       string
+	Column      string
+	IfNotExists bool
 }
 
 type DropTableStmt struct {
@@ -286,8 +308,15 @@ func (p *parser) expectSym(sym string) error {
 }
 
 func parseStatements(sql string) ([]any, error) {
+	return parseStatementsParams(sql, nil)
+}
+
+func parseStatementsParams(sql string, params []any) ([]any, error) {
 	toks, err := lex(sql)
 	if err != nil {
+		return nil, err
+	}
+	if err := bindTokenParams(toks, params); err != nil {
 		return nil, err
 	}
 	p := &parser{toks: toks}
@@ -304,6 +333,47 @@ func parseStatements(sql string) ([]any, error) {
 		p.matchUpper(";")
 	}
 	return stmts, nil
+}
+
+func bindTokenParams(toks []token, params []any) error {
+	posIdx := 0
+	for i := range toks {
+		if toks[i].kind != "param" {
+			continue
+		}
+		var idx int
+		if toks[i].val == "?" {
+			idx = posIdx
+			posIdx++
+		} else {
+			n, err := fmt.Sscanf(toks[i].val, "%d", &idx)
+			if err != nil || n != 1 || idx <= 0 {
+				return fmt.Errorf("invalid parameter placeholder $%s", toks[i].val)
+			}
+			idx-- // 1-based $1 -> 0-based
+		}
+		if idx < 0 || idx >= len(params) {
+			return fmt.Errorf("missing bind parameter #%d (have %d)", idx+1, len(params))
+		}
+		val := params[idx]
+		switch v := val.(type) {
+		case nil:
+			toks[i] = token{kind: "ident", val: "NULL"}
+		case bool:
+			if v {
+				toks[i] = token{kind: "str", val: "true"}
+			} else {
+				toks[i] = token{kind: "str", val: "false"}
+			}
+		case int, int64, int32, uint, uint64, uint32, float64, float32:
+			toks[i] = token{kind: "num", val: fmt.Sprint(v)}
+		case []byte:
+			toks[i] = token{kind: "str", val: string(v)}
+		default:
+			toks[i] = token{kind: "str", val: fmt.Sprint(v)}
+		}
+	}
+	return nil
 }
 
 // IsReadOnlySQL reports whether every statement in sql is read-only
@@ -341,6 +411,9 @@ func (p *parser) parseOne() (any, error) {
 	case "DELETE":
 		return p.parseDelete()
 	case "CREATE":
+		if p.pos+1 < len(p.toks) && strings.ToUpper(p.toks[p.pos+1].val) == "INDEX" {
+			return p.parseCreateIndex()
+		}
 		return p.parseCreateTable()
 	case "ALTER":
 		return p.parseAlterTable()
@@ -399,23 +472,77 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 	}
 	st.Table = strings.ToLower(tblTok.val)
 
-	// Optional column definitions: (col1 TYPE1, col2 TYPE2, ...)
+	// Optional column definitions: (col1 TYPE1 [PRIMARY KEY AUTOINCREMENT|UNIQUE], ..., [PRIMARY KEY (c1,c2)], [UNIQUE (c1,c2)])
 	if p.matchUpper("(") {
 		for p.pos < len(p.toks) && p.peekUpper() != ")" {
 			if p.matchUpper(",") {
 				continue
 			}
+			// Table-level PRIMARY KEY (...) or UNIQUE (...)
+			if p.matchUpper("PRIMARY") {
+				if !p.matchUpper("KEY") {
+					return nil, fmt.Errorf("expected KEY after PRIMARY")
+				}
+				cols, err := p.parseParenIdentList()
+				if err != nil {
+					return nil, err
+				}
+				st.PrimaryKey = cols
+				continue
+			}
+			if p.matchUpper("UNIQUE") {
+				cols, err := p.parseParenIdentList()
+				if err != nil {
+					return nil, err
+				}
+				st.UniqueKeys = append(st.UniqueKeys, cols)
+				continue
+			}
+
 			colTok, ok := p.next()
 			if !ok {
 				return nil, fmt.Errorf("unexpected EOF in column list")
 			}
+			colName := strings.ToLower(colTok.val)
 			colType := "STRING"
 			if nt, ok := p.peek(); ok && nt.val != "," && nt.val != ")" {
 				colType = strings.ToUpper(nt.val)
 				p.next()
 			}
+			// Consume column-level constraints (PRIMARY KEY, AUTOINCREMENT, UNIQUE, NOT NULL, DEFAULT x)
+			for p.pos < len(p.toks) && p.peekUpper() != "," && p.peekUpper() != ")" {
+				ck := p.peekUpper()
+				switch ck {
+				case "PRIMARY":
+					p.next()
+					if !p.matchUpper("KEY") {
+						return nil, fmt.Errorf("expected KEY after PRIMARY")
+					}
+					st.PrimaryKey = []string{colName}
+					if p.matchUpper("AUTOINCREMENT") {
+						st.AutoIncCol = colName
+					} else if strings.HasPrefix(colType, "INT") || strings.HasPrefix(colType, "UINT") {
+						// SQLite INTEGER PRIMARY KEY implies auto-increment
+						st.AutoIncCol = colName
+					}
+				case "AUTOINCREMENT":
+					p.next()
+					st.AutoIncCol = colName
+				case "UNIQUE":
+					p.next()
+					st.UniqueKeys = append(st.UniqueKeys, []string{colName})
+				case "NOT":
+					p.next()
+					_ = p.matchUpper("NULL")
+				case "DEFAULT":
+					p.next()
+					_, _ = p.next()
+				default:
+					return nil, fmt.Errorf("unexpected column constraint %q", ck)
+				}
+			}
 			st.Columns = append(st.Columns, ColumnDef{
-				Name: strings.ToLower(colTok.val),
+				Name: colName,
 				Type: colType,
 			})
 		}
@@ -763,16 +890,24 @@ func (p *parser) parseSelectItem() (SelectItem, error) {
 	if !ok {
 		return SelectItem{}, fmt.Errorf("unexpected EOF in select list")
 	}
+	if t.kind == "sym" && t.val != "*" {
+		return SelectItem{}, fmt.Errorf("unexpected symbol %q in SELECT list", t.val)
+	}
 	colName := strings.ToLower(t.val)
 	if p.peekUpper() == "." {
 		p.next()
-		if cTok, ok := p.next(); ok {
-			colName = colName + "." + strings.ToLower(cTok.val)
+		cTok, ok := p.next()
+		if !ok || cTok.kind == "sym" {
+			return SelectItem{}, fmt.Errorf("expected column name after '.'")
 		}
+		colName = colName + "." + strings.ToLower(cTok.val)
 	}
 	item := SelectItem{Col: colName}
 	upper := strings.ToUpper(t.val)
-	if (upper == "COUNT" || upper == "SUM" || upper == "AVG" || upper == "MIN" || upper == "MAX") && p.peekUpper() == "(" {
+	if p.peekUpper() == "(" {
+		if upper != "COUNT" && upper != "SUM" && upper != "AVG" && upper != "MIN" && upper != "MAX" {
+			return SelectItem{}, fmt.Errorf("unsupported SQL function %q", upper)
+		}
 		p.next() // (
 		argTok, ok := p.next()
 		if !ok {
@@ -786,22 +921,40 @@ func (p *parser) parseSelectItem() (SelectItem, error) {
 	}
 	if p.matchUpper("AS") {
 		al, ok := p.next()
-		if !ok {
+		if !ok || al.kind == "sym" {
 			return SelectItem{}, fmt.Errorf("expected alias after AS")
 		}
 		item.Alias = strings.ToLower(al.val)
+	}
+	if nextUp := p.peekUpper(); nextUp != "," && nextUp != "FROM" {
+		return SelectItem{}, fmt.Errorf("unexpected token %q in SELECT list", nextUp)
 	}
 	return item, nil
 }
 
 func (p *parser) parseInsert() (*InsertStmt, error) {
 	kw, _ := p.next()
+	conflictPolicy := ""
+	if p.matchUpper("OR") {
+		pol, ok := p.next()
+		if !ok {
+			return nil, fmt.Errorf("expected REPLACE or IGNORE after OR")
+		}
+		conflictPolicy = strings.ToUpper(pol.val)
+		if conflictPolicy != "REPLACE" && conflictPolicy != "IGNORE" {
+			return nil, fmt.Errorf("unsupported INSERT OR %s", conflictPolicy)
+		}
+	}
 	p.matchUpper("INTO")
 	tbl, ok := p.next()
 	if !ok {
 		return nil, fmt.Errorf("expected table name")
 	}
-	st := &InsertStmt{Command: strings.ToUpper(kw.val), Table: tbl.val}
+	st := &InsertStmt{
+		Command:        strings.ToUpper(kw.val),
+		ConflictPolicy: conflictPolicy,
+		Table:          tbl.val,
+	}
 	if p.matchUpper("(") {
 		for p.pos < len(p.toks) && p.peekUpper() != ")" {
 			if p.matchUpper(",") {
@@ -837,6 +990,101 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			break
 		}
 	}
+	if p.matchUpper("ON") {
+		if !p.matchUpper("CONFLICT") {
+			return nil, fmt.Errorf("expected CONFLICT after ON")
+		}
+		if p.peekUpper() == "(" {
+			cols, err := p.parseParenIdentList()
+			if err != nil {
+				return nil, err
+			}
+			st.ConflictCols = cols
+		}
+		if !p.matchUpper("DO") {
+			return nil, fmt.Errorf("expected DO in ON CONFLICT")
+		}
+		if p.matchUpper("NOTHING") {
+			st.ConflictPolicy = "IGNORE"
+		} else if p.matchUpper("UPDATE") {
+			if !p.matchUpper("SET") {
+				return nil, fmt.Errorf("expected SET after DO UPDATE")
+			}
+			st.ConflictPolicy = "UPDATE"
+			st.ConflictSets = map[string]string{}
+			for p.pos < len(p.toks) && p.peekUpper() != ";" {
+				if p.matchUpper(",") {
+					continue
+				}
+				col, ok := p.next()
+				if !ok {
+					break
+				}
+				if err := p.expectSym("="); err != nil {
+					return nil, err
+				}
+				val, ok := p.next()
+				if !ok {
+					return nil, fmt.Errorf("expected value in DO UPDATE SET")
+				}
+				st.ConflictSets[strings.ToLower(col.val)] = val.val
+			}
+		} else {
+			return nil, fmt.Errorf("expected NOTHING or UPDATE after DO")
+		}
+	}
+	return st, nil
+}
+
+func (p *parser) parseParenIdentList() ([]string, error) {
+	if err := p.expectSym("("); err != nil {
+		return nil, err
+	}
+	var cols []string
+	for p.pos < len(p.toks) && p.peekUpper() != ")" {
+		if p.matchUpper(",") {
+			continue
+		}
+		t, ok := p.next()
+		if !ok {
+			return nil, fmt.Errorf("unexpected EOF in column list")
+		}
+		cols = append(cols, strings.ToLower(t.val))
+	}
+	if err := p.expectSym(")"); err != nil {
+		return nil, err
+	}
+	return cols, nil
+}
+
+func (p *parser) parseCreateIndex() (*CreateIndexStmt, error) {
+	p.next() // CREATE
+	p.next() // INDEX
+	st := &CreateIndexStmt{}
+	if p.matchUpper("IF") {
+		if !p.matchUpper("NOT") || !p.matchUpper("EXISTS") {
+			return nil, fmt.Errorf("expected IF NOT EXISTS")
+		}
+		st.IfNotExists = true
+	}
+	nameTok, ok := p.next()
+	if !ok {
+		return nil, fmt.Errorf("expected index name")
+	}
+	st.Name = strings.ToLower(nameTok.val)
+	if !p.matchUpper("ON") {
+		return nil, fmt.Errorf("expected ON in CREATE INDEX")
+	}
+	tblTok, ok := p.next()
+	if !ok {
+		return nil, fmt.Errorf("expected table name in CREATE INDEX")
+	}
+	st.Table = strings.ToLower(tblTok.val)
+	cols, err := p.parseParenIdentList()
+	if err != nil || len(cols) != 1 {
+		return nil, fmt.Errorf("CREATE INDEX expects single column (col)")
+	}
+	st.Column = cols[0]
 	return st, nil
 }
 

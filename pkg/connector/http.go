@@ -49,8 +49,10 @@ func (c *Connector) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"stats":  c.Stats(),
+		"status":         "ok",
+		"engineVersion":  "0.3.0",
+		"catalogVersion": 1,
+		"stats":          c.Stats(),
 	})
 }
 
@@ -127,6 +129,7 @@ func (c *Connector) handleQuery(w http.ResponseWriter, r *http.Request) {
 		SessionID string `json:"sessionId"`
 		ReadOnly  bool   `json:"readOnly"`
 		SQL       string `json:"sql"`
+		Params    []any  `json:"params"`
 		All       bool   `json:"all"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -156,7 +159,7 @@ func (c *Connector) handleQuery(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 
 	if req.All {
-		results, err := conn.ExecAll(r.Context(), req.SQL)
+		results, err := conn.ExecAllParams(r.Context(), req.SQL, req.Params)
 		if err != nil {
 			code := http.StatusBadRequest
 			if strings.Contains(err.Error(), "read-only") {
@@ -169,7 +172,7 @@ func (c *Connector) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := conn.Exec(r.Context(), req.SQL)
+	res, err := conn.ExecParams(r.Context(), req.SQL, req.Params...)
 	if err != nil {
 		code := http.StatusBadRequest
 		if strings.Contains(err.Error(), "read-only") {

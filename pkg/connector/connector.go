@@ -319,6 +319,7 @@ func (c *Connector) Connect(ctx context.Context, opts ConnectOptions) (*Connecti
 		readOnly:     opts.ReadOnly,
 		defaultTable: opts.DefaultTable,
 		createdAt:    time.Now(),
+		tx:           c.catalog.NewTxState(),
 	}
 	if opts.SessionID != "" {
 		if err := conn.AttachSession(opts.SessionID); err != nil {
@@ -338,6 +339,7 @@ type Connection struct {
 	readOnly     bool
 	defaultTable string
 	createdAt    time.Time
+	tx           *dsl.TxState
 	closed       bool
 }
 
@@ -395,7 +397,11 @@ func (cn *Connection) Ping(ctx context.Context) error {
 }
 
 func (cn *Connection) Exec(ctx context.Context, sql string) (*dsl.Result, error) {
-	results, err := cn.ExecAll(ctx, sql)
+	return cn.ExecParams(ctx, sql)
+}
+
+func (cn *Connection) ExecParams(ctx context.Context, sql string, params ...any) (*dsl.Result, error) {
+	results, err := cn.ExecAllParams(ctx, sql, params)
 	if err != nil {
 		return nil, err
 	}
@@ -406,6 +412,10 @@ func (cn *Connection) Exec(ctx context.Context, sql string) (*dsl.Result, error)
 }
 
 func (cn *Connection) ExecAll(ctx context.Context, sql string) ([]*dsl.Result, error) {
+	return cn.ExecAllParams(ctx, sql, nil)
+}
+
+func (cn *Connection) ExecAllParams(ctx context.Context, sql string, params []any) ([]*dsl.Result, error) {
 	cn.mu.Lock()
 	if cn.closed {
 		cn.mu.Unlock()
@@ -456,7 +466,7 @@ func (cn *Connection) ExecAll(ctx context.Context, sql string) ([]*dsl.Result, e
 	}
 	ch := make(chan execOut, 1)
 	go func() {
-		res, err := cn.connector.catalog.ExecAllCtx(ctx, sql)
+		res, err := cn.connector.catalog.ExecAllCtxParamsTx(ctx, sql, params, cn.tx)
 		ch <- execOut{res: res, err: err}
 	}()
 

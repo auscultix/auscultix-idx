@@ -187,8 +187,8 @@ func main() {
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		dbDir := fs.String("db", "idx_catalog", "catalog directory")
-		addr := fs.String("addr", ":8484", "HTTP listen address")
-		rpcAddr := fs.String("rpc-addr", ":8485", "Framed socket RPC listen address")
+		addr := fs.String("addr", "127.0.0.1:8484", "HTTP listen address")
+		rpcAddr := fs.String("rpc-addr", "127.0.0.1:8485", "Framed socket RPC listen address")
 		authToken := fs.String("auth-token", "", "optional shared auth token")
 		tlsCert := fs.String("tls-cert", "", "optional TLS certificate PEM path")
 		tlsKey := fs.String("tls-key", "", "optional TLS private key PEM path")

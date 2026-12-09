@@ -20,11 +20,16 @@ import (
 )
 
 type TableSpec struct {
-	Name    string      `json:"name"`
-	Mode    string      `json:"mode"`   // "mutable" | "append_only"
-	Layout  string      `json:"layout"` // "hybrid" | "row" | "columnar"
-	Sync    string      `json:"sync,omitempty"`
-	Columns []ColumnDef `json:"columns,omitempty"`
+	Name       string      `json:"name"`
+	Mode       string      `json:"mode"`   // "mutable" | "append_only"
+	Layout     string      `json:"layout"` // "hybrid" | "row" | "columnar"
+	Sync       string      `json:"sync,omitempty"`
+	Columns    []ColumnDef `json:"columns,omitempty"`
+	AutoIncCol string      `json:"autoIncCol,omitempty"`
+	NextSeq    uint64      `json:"nextSeq,omitempty"`
+	PrimaryKey []string    `json:"primaryKey,omitempty"`
+	UniqueKeys [][]string  `json:"uniqueKeys,omitempty"`
+	Indexes    []string    `json:"indexes,omitempty"`
 }
 
 type catalogFile struct {
@@ -33,9 +38,13 @@ type catalogFile struct {
 }
 
 type managedTable struct {
-	spec   TableSpec
-	target Target
-	close  func() error
+	spec      TableSpec
+	target    Target
+	close     func() error
+	idxMu     sync.RWMutex
+	colTypes  map[string]string
+	fieldIdx  map[string]map[string]map[uint64]bool
+	uniqueIdx map[string]map[string]uint64
 }
 
 // Catalog manages multiple named tables, each backed by its own DDL-selected
@@ -119,11 +128,16 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &managedTable{
+		mt := &managedTable{
 			spec:   spec,
 			target: MutableTarget{S: st},
 			close:  st.Close,
-		}, nil
+		}
+		if err := mt.initIndexes(); err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+		return mt, nil
 	case "append_only":
 		lg, err := appendlog.Open(tblDir, appendlog.Options{
 			Layout:     layout,
@@ -132,11 +146,16 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &managedTable{
+		mt := &managedTable{
 			spec:   spec,
 			target: AppendTarget{L: lg},
 			close:  lg.Close,
-		}, nil
+		}
+		if err := mt.initIndexes(); err != nil {
+			_ = lg.Close()
+			return nil, err
+		}
+		return mt, nil
 	default:
 		return nil, fmt.Errorf("unsupported table mode %q", spec.Mode)
 	}
@@ -168,7 +187,11 @@ func (c *Catalog) Target(table string) (Target, bool) {
 }
 
 func (c *Catalog) Exec(sql string) (*Result, error) {
-	results, err := c.ExecAll(sql)
+	return c.ExecParams(sql)
+}
+
+func (c *Catalog) ExecParams(sql string, params ...any) (*Result, error) {
+	results, err := c.ExecAllCtxParams(context.Background(), sql, params)
 	if err != nil {
 		return nil, err
 	}
@@ -179,20 +202,32 @@ func (c *Catalog) Exec(sql string) (*Result, error) {
 }
 
 func (c *Catalog) ExecAll(sql string) ([]*Result, error) {
-	return c.ExecAllCtx(context.Background(), sql)
+	return c.ExecAllCtxParams(context.Background(), sql, nil)
 }
 
 func (c *Catalog) ExecAllCtx(ctx context.Context, sql string) ([]*Result, error) {
+	return c.ExecAllCtxParams(ctx, sql, nil)
+}
+
+func (c *Catalog) ExecAllCtxParams(ctx context.Context, sql string, params []any) ([]*Result, error) {
+	return c.ExecAllCtxParamsTx(ctx, sql, params, nil)
+}
+
+// ExecAllCtxParamsTx executes SQL statements with bound parameters and an optional persistent TxState.
+func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []any, tx *TxState) ([]*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	stmts, err := parseStatements(sql)
+	stmts, err := parseStatementsParams(sql, params)
 	if err != nil {
 		return nil, err
 	}
+	localTx := false
+	if tx == nil {
+		tx = c.NewTxState()
+		localTx = true
+	}
 	out := make([]*Result, 0, len(stmts))
-	inTx := false
-	var txQueue []any
 
 	execSingle := func(st any) (*Result, error) {
 		t0 := time.Now()
@@ -201,6 +236,8 @@ func (c *Catalog) ExecAllCtx(ctx context.Context, sql string) ([]*Result, error)
 		switch s := st.(type) {
 		case *CreateTableStmt:
 			res, execErr = c.execCreateTable(s)
+		case *CreateIndexStmt:
+			res, execErr = c.execCreateIndex(s)
 		case *AlterTableStmt:
 			res, execErr = c.execAlterTable(s)
 		case *DropTableStmt:
@@ -215,16 +252,16 @@ func (c *Catalog) ExecAllCtx(ctx context.Context, sql string) ([]*Result, error)
 			if s.Join != nil {
 				res, execErr = c.execSelectWithJoin(s)
 			} else {
-				res, execErr = c.execOnTable(s.Table, s)
+				res, execErr = c.execOnTableTx(s.Table, s, tx)
 			}
 		case *InsertStmt:
-			res, execErr = c.execOnTable(s.Table, s)
+			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		case *UpdateStmt:
-			res, execErr = c.execOnTable(s.Table, s)
+			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		case *DeleteStmt:
-			res, execErr = c.execOnTable(s.Table, s)
+			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		case *SimpleStmt:
-			res, execErr = c.execOnTable(s.Table, s)
+			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		default:
 			return nil, fmt.Errorf("unsupported statement type %T", st)
 		}
@@ -237,54 +274,47 @@ func (c *Catalog) ExecAllCtx(ctx context.Context, sql string) ([]*Result, error)
 
 	for _, st := range stmts {
 		if err := ctx.Err(); err != nil {
+			if localTx && tx.active {
+				_ = c.rollbackTx(tx)
+			}
 			return nil, err
 		}
-		if tx, ok := st.(*TxStmt); ok {
-			switch tx.Action {
+		if txs, ok := st.(*TxStmt); ok {
+			switch txs.Action {
 			case "BEGIN":
-				if inTx {
+				if tx.active {
 					return nil, fmt.Errorf("transaction already active")
 				}
-				inTx = true
-				txQueue = nil
+				tx.active = true
+				tx.undos = nil
 				out = append(out, &Result{Command: "BEGIN"})
 			case "ROLLBACK":
-				if !inTx {
-					return nil, fmt.Errorf("no active transaction to ROLLBACK")
+				if err := c.rollbackTx(tx); err != nil {
+					return nil, err
 				}
-				inTx = false
-				txQueue = nil
 				out = append(out, &Result{Command: "ROLLBACK"})
 			case "COMMIT":
-				if !inTx {
+				if !tx.active {
 					return nil, fmt.Errorf("no active transaction to COMMIT")
 				}
-				inTx = false
-				committed := 0
-				for _, qst := range txQueue {
-					if _, err := execSingle(qst); err != nil {
-						txQueue = nil
-						return nil, fmt.Errorf("commit failed: %w", err)
-					}
-					committed++
-				}
-				txQueue = nil
-				out = append(out, &Result{Command: "COMMIT", Affected: committed})
+				tx.mu.Lock()
+				cnt := len(tx.undos)
+				tx.undos = nil
+				tx.active = false
+				tx.mu.Unlock()
+				c.mu.Lock()
+				_ = c.persistLocked()
+				c.mu.Unlock()
+				out = append(out, &Result{Command: "COMMIT", Affected: cnt})
 			}
 			continue
 		}
 
-		if inTx {
-			switch st.(type) {
-			case *InsertStmt, *UpdateStmt, *DeleteStmt:
-				txQueue = append(txQueue, st)
-				out = append(out, &Result{Command: "QUEUED"})
-				continue
-			}
-		}
-
 		res, err := execSingle(st)
 		if err != nil {
+			if tx.active {
+				_ = c.rollbackTx(tx)
+			}
 			return nil, err
 		}
 		out = append(out, res)
@@ -292,7 +322,7 @@ func (c *Catalog) ExecAllCtx(ctx context.Context, sql string) ([]*Result, error)
 	return out, nil
 }
 
-func (c *Catalog) execOnTable(table string, st any) (*Result, error) {
+func (c *Catalog) execOnTableTx(table string, st any, tx *TxState) (*Result, error) {
 	if table == "" {
 		return nil, fmt.Errorf("table name is required")
 	}
@@ -304,15 +334,16 @@ func (c *Catalog) execOnTable(table string, st any) (*Result, error) {
 	}
 	switch s := st.(type) {
 	case *InsertStmt:
-		if err := validateInsertSchema(mt.spec.Columns, s); err != nil {
-			return nil, err
-		}
+		return c.execInsertTable(mt, s, tx)
 	case *UpdateStmt:
-		if err := validateUpdateSchema(mt.spec.Columns, s); err != nil {
-			return nil, err
-		}
+		return c.execUpdateTable(mt, s, tx)
+	case *DeleteStmt:
+		return c.execDeleteTable(mt, s, tx)
+	case *SelectStmt:
+		return c.execSelectTable(mt, s)
+	default:
+		return execOne(mt.target, st)
 	}
-	return execOne(mt.target, st)
 }
 
 func validateInsertSchema(cols []ColumnDef, s *InsertStmt) error {
@@ -592,11 +623,14 @@ func (c *Catalog) execCreateTable(s *CreateTableStmt) (*Result, error) {
 	}
 
 	spec := TableSpec{
-		Name:    name,
-		Mode:    s.Mode,
-		Layout:  s.Layout,
-		Sync:    s.Sync,
-		Columns: s.Columns,
+		Name:       name,
+		Mode:       s.Mode,
+		Layout:     s.Layout,
+		Sync:       s.Sync,
+		Columns:    s.Columns,
+		AutoIncCol: s.AutoIncCol,
+		PrimaryKey: s.PrimaryKey,
+		UniqueKeys: s.UniqueKeys,
 	}
 	mt, err := c.openTableDir(spec)
 	if err != nil {

@@ -26,7 +26,7 @@ func TestSQLDSLOnMutableAndAppendOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := Exec(mt, `SELECT key, payload FROM sbom WHERE severity = 'critical' AND payload CONTAINS 'cve-2021-44228'`)
+	res, err := Exec(mt, `SELECT key, payload FROM sbom WHERE severity = 'CRITICAL' AND payload CONTAINS 'cve-2021-44228'`)
 	if err != nil || res.Count != 1 || res.Rows[0]["key"] != "pkg:log4j" {
 		t.Fatalf("unexpected SELECT result: %+v (err=%v)", res, err)
 	}
@@ -310,5 +310,130 @@ func TestLiveBackupAndRestore(t *testing.T) {
 	res2, err := restored.Exec(`VERIFY audit`)
 	if err != nil || res2.Verified == nil || !*res2.Verified {
 		t.Fatalf("expected VERIFY true on restored audit table, got %+v err=%v", res2, err)
+	}
+}
+
+func TestMigrationP0FixesAndFeatures(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	// P0-3 & P0-4: AUTOINCREMENT + UNIQUE + Composite PK + P0-7 CREATE INDEX
+	if _, err := cat.ExecAll(`
+		CREATE TABLE projects (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name STRING NOT NULL,
+			version STRING NOT NULL,
+			path STRING,
+			sev STRING,
+			state STRING,
+			UNIQUE (name, version)
+		) WITH (mode='mutable', layout='hybrid');
+
+		CREATE TABLE sast_triage (
+			project_id INT64,
+			fingerprint STRING,
+			status STRING,
+			PRIMARY KEY (project_id, fingerprint)
+		) WITH (mode='mutable', layout='row');
+
+		CREATE INDEX idx_proj_sev ON projects (sev);
+	`); err != nil {
+		t.Fatalf("DDL setup: %v", err)
+	}
+
+	// X-3 & P0-2: Bind parameters (?) + Windows backslash preservation + LastInsertID
+	r1, err := cat.ExecParams(
+		`INSERT INTO projects (name, version, path, sev, state) VALUES (?, ?, ?, ?, ?)`,
+		"pacs", "1.0", `C:\Users\admin\src\net\a.c`, "High", "",
+	)
+	if err != nil || r1.LastInsertID != 1 {
+		t.Fatalf("insert 1: lastID=%d err=%v", r1.LastInsertID, err)
+	}
+	r2, err := cat.ExecParams(
+		`INSERT INTO projects (name, version, path, sev, state) VALUES ($1, $2, $3, $4, $5)`,
+		"ris", "2.0", `src/net/b.c`, "high", nil,
+	)
+	if err != nil || r2.LastInsertID != 2 {
+		t.Fatalf("insert 2: lastID=%d err=%v", r2.LastInsertID, err)
+	}
+
+	// X-1: id != doc_id (WHERE id >= 2 returns ONLY id=2, not id=1)
+	resID, err := cat.Exec(`SELECT * FROM projects WHERE id >= 2`)
+	if err != nil || resID.Count != 1 {
+		t.Fatalf("X-1 failed: expected 1 row for id >= 2, got %+v err=%v", resID, err)
+	}
+	// X-7: SELECT * returns flat typed columns
+	if resID.Rows[0]["id"] != int64(2) || resID.Rows[0]["name"] != "ris" {
+		t.Fatalf("X-7 failed: expected flat typed id=int64(2), got %+v", resID.Rows[0])
+	}
+
+	// X-3: Windows backslash preserved
+	resPath, err := cat.ExecParams(`SELECT path FROM projects WHERE path = ?`, `C:\Users\admin\src\net\a.c`)
+	if err != nil || resPath.Count != 1 || resPath.Rows[0]["path"] != `C:\Users\admin\src\net\a.c` {
+		t.Fatalf("X-3/X-4 path lookup failed: %+v err=%v", resPath, err)
+	}
+
+	// X-4 & P0-6 & P0-7: Case-sensitive = on indexed column, empty string vs NULL
+	resHigh, err := cat.Exec(`SELECT id FROM projects WHERE sev = 'High'`)
+	if err != nil || resHigh.Count != 1 || resHigh.Rows[0]["id"] != int64(1) {
+		t.Fatalf("X-4 case-sensitive = failed: %+v err=%v", resHigh, err)
+	}
+	resEmpty, err := cat.Exec(`SELECT id FROM projects WHERE state = ''`)
+	if err != nil || resEmpty.Count != 1 || resEmpty.Rows[0]["id"] != int64(1) {
+		t.Fatalf("X-4 empty string = failed: %+v err=%v", resEmpty, err)
+	}
+	resNull, err := cat.Exec(`SELECT id FROM projects WHERE state IS NULL`)
+	if err != nil || resNull.Count != 1 || resNull.Rows[0]["id"] != int64(2) {
+		t.Fatalf("P0-6 IS NULL failed: %+v err=%v", resNull, err)
+	}
+
+	// X-2: UPDATE preserves user id
+	if _, err := cat.Exec(`UPDATE projects SET version = '1.1' WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE: %v", err)
+	}
+	resAfterUpd, err := cat.Exec(`SELECT id, version FROM projects WHERE id = 1`)
+	if err != nil || resAfterUpd.Count != 1 || resAfterUpd.Rows[0]["version"] != "1.1" {
+		t.Fatalf("X-2 UPDATE id failed: %+v err=%v", resAfterUpd, err)
+	}
+
+	// X-6: Unsupported syntax/function returns error
+	if _, err := cat.Exec(`SELECT COALESCE(version, '') FROM projects`); err == nil {
+		t.Fatalf("X-6 failed: expected error on unsupported COALESCE function")
+	}
+
+	// P0-4: Composite PK + INSERT OR IGNORE + ON CONFLICT DO UPDATE
+	if _, err := cat.Exec(`INSERT INTO sast_triage (project_id, fingerprint, status) VALUES (1, 'fp-abc', 'OPEN')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.Exec(`INSERT INTO sast_triage (project_id, fingerprint, status) VALUES (1, 'fp-abc', 'DUP')`); err == nil {
+		t.Fatalf("expected composite PK violation error")
+	}
+	if _, err := cat.Exec(`INSERT OR IGNORE INTO sast_triage (project_id, fingerprint, status) VALUES (1, 'fp-abc', 'DUP')`); err != nil {
+		t.Fatalf("INSERT OR IGNORE: %v", err)
+	}
+	if _, err := cat.Exec(`INSERT INTO sast_triage (project_id, fingerprint, status) VALUES (1, 'fp-abc', 'OPEN') ON CONFLICT (project_id, fingerprint) DO UPDATE SET status = 'FIXED'`); err != nil {
+		t.Fatalf("ON CONFLICT DO UPDATE: %v", err)
+	}
+	resTriage, err := cat.Exec(`SELECT status FROM sast_triage WHERE fingerprint = 'fp-abc'`)
+	if err != nil || resTriage.Count != 1 || resTriage.Rows[0]["status"] != "FIXED" {
+		t.Fatalf("expected status=FIXED after ON CONFLICT, got %+v err=%v", resTriage, err)
+	}
+
+	// X-5 & P0-5: Atomic transaction rollback on second statement failure
+	if _, err := cat.ExecAll(`
+		BEGIN;
+		INSERT INTO projects (name, version, path, sev, state) VALUES ('tx-ok', '1.0', 'x', 'Low', '');
+		INSERT INTO projects (name, version, path, sev, state) VALUES ('tx-ok', '1.0', 'x', 'Low', '');
+		COMMIT;
+	`); err == nil {
+		t.Fatalf("expected second duplicate INSERT in TX to fail")
+	}
+	resTxCheck, err := cat.Exec(`SELECT id FROM projects WHERE name = 'tx-ok'`)
+	if err != nil || resTxCheck.Count != 0 {
+		t.Fatalf("X-5/P0-5 failed: expected first INSERT to be rolled back atomically, got %+v err=%v", resTxCheck, err)
 	}
 }

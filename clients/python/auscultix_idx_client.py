@@ -85,21 +85,27 @@ class AuscultixRPCClient:
         self.session_id = resp["session"]["id"]
         return resp["session"]
 
-    def exec(self, sql: str, read_only: bool = False) -> Dict[str, Any]:
-        resp = self._call(OP_QUERY, {
+    def exec(self, sql: str, params: Optional[List[Any]] = None, read_only: bool = False) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
             "sessionId": self.session_id or "",
             "readOnly": read_only,
             "sql": sql,
-        })
+        }
+        if params is not None:
+            body["params"] = params
+        resp = self._call(OP_QUERY, body)
         return resp["result"]
 
-    def exec_all(self, sql: str, read_only: bool = False) -> List[Dict[str, Any]]:
-        resp = self._call(OP_QUERY, {
+    def exec_all(self, sql: str, params: Optional[List[Any]] = None, read_only: bool = False) -> List[Dict[str, Any]]:
+        body: Dict[str, Any] = {
             "sessionId": self.session_id or "",
             "readOnly": read_only,
             "sql": sql,
             "all": True,
-        })
+        }
+        if params is not None:
+            body["params"] = params
+        resp = self._call(OP_QUERY, body)
         return resp["results"]
 
 
@@ -127,5 +133,8 @@ class AuscultixHTTPClient:
         self.session_id = sess["id"]
         return sess
 
-    def exec(self, sql: str) -> Dict[str, Any]:
-        return self._req("POST", "/v1/query", {"sessionId": self.session_id or "", "sql": sql})
+    def exec(self, sql: str, params: Optional[List[Any]] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"sessionId": self.session_id or "", "sql": sql}
+        if params is not None:
+            body["params"] = params
+        return self._req("POST", "/v1/query", body)

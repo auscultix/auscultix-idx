@@ -42,6 +42,7 @@ type rpcQueryReq struct {
 	SessionID string `json:"sessionId,omitempty"`
 	ReadOnly  bool   `json:"readOnly,omitempty"`
 	SQL       string `json:"sql"`
+	Params    []any  `json:"params,omitempty"`
 	All       bool   `json:"all,omitempty"`
 }
 
@@ -211,7 +212,7 @@ func (c *Connector) dispatchRPC(ctx context.Context, logical *Connection, op byt
 			logical.mu.Unlock()
 		}
 		if req.All {
-			results, err := logical.ExecAll(ctx, req.SQL)
+			results, err := logical.ExecAllParams(ctx, req.SQL, req.Params)
 			if err != nil {
 				b, _ := json.Marshal(rpcQueryResp{OK: false, Error: err.Error()})
 				return b
@@ -219,7 +220,7 @@ func (c *Connector) dispatchRPC(ctx context.Context, logical *Connection, op byt
 			b, _ := json.Marshal(rpcQueryResp{OK: true, Results: results})
 			return b
 		}
-		res, err := logical.Exec(ctx, req.SQL)
+		res, err := logical.ExecParams(ctx, req.SQL, req.Params...)
 		if err != nil {
 			b, _ := json.Marshal(rpcQueryResp{OK: false, Error: err.Error()})
 			return b
@@ -411,11 +412,12 @@ func (rc *RPCClient) BeginSession(opts SessionOptions) (*Session, error) {
 	return out.Session, nil
 }
 
-func (rc *RPCClient) Exec(sql string) (*dsl.Result, error) {
+func (rc *RPCClient) Exec(sql string, params ...any) (*dsl.Result, error) {
 	raw, err := rc.call(opQuery, rpcQueryReq{
 		SessionID: rc.sess,
 		ReadOnly:  rc.readO,
 		SQL:       sql,
+		Params:    params,
 	})
 	if err != nil {
 		return nil, err
@@ -430,11 +432,12 @@ func (rc *RPCClient) Exec(sql string) (*dsl.Result, error) {
 	return out.Result, nil
 }
 
-func (rc *RPCClient) ExecAll(sql string) ([]*dsl.Result, error) {
+func (rc *RPCClient) ExecAll(sql string, params ...any) ([]*dsl.Result, error) {
 	raw, err := rc.call(opQuery, rpcQueryReq{
 		SessionID: rc.sess,
 		ReadOnly:  rc.readO,
 		SQL:       sql,
+		Params:    params,
 		All:       true,
 	})
 	if err != nil {
