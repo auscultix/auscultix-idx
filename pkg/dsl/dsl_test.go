@@ -1,6 +1,8 @@
 package dsl
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"auscultix-idx/pkg/appendlog"
@@ -107,5 +109,111 @@ func TestSQLDSLOnMutableAndAppendOnly(t *testing.T) {
 	}
 	if _, err := Exec(at, `DELETE FROM audit WHERE doc_id = 1`); err == nil {
 		t.Fatalf("expected DELETE to be rejected on append-only store")
+	}
+}
+
+func TestDDLCatalogModesAndLayouts(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatalf("OpenCatalog: %v", err)
+	}
+
+	// 1. Create Append-Only + Columnar table and Mutable + Row table via DDL
+	if _, err := cat.Exec(`
+		CREATE TABLE audit_logs (id UINT64, severity STRING, score FLOAT64, payload BYTES)
+		WITH (mode = 'append_only', layout = 'columnar');
+		CREATE TABLE findings (id UINT64, pkg STRING, payload BYTES)
+		WITH (mode = 'mutable', layout = 'row');
+	`); err != nil {
+		cat.Close()
+		t.Fatalf("CREATE TABLE DDL: %v", err)
+	}
+
+	// 2. Insert & Seal on append_only/columnar table
+	if _, err := cat.Exec(`
+		INSERT INTO audit_logs (key, severity, score, payload) VALUES
+		('a1', 'HIGH', 8.5, 'login fail'),
+		('a2', 'HIGH', 9.5, 'priv esc'),
+		('a3', 'LOW', 2.0, 'ping');
+		SEAL audit_logs;
+	`); err != nil {
+		cat.Close()
+		t.Fatalf("audit_logs insert/seal: %v", err)
+	}
+
+	// Verify columnar layout omitted docs.zst while keeping columns.zst & hash chain
+	partDir := filepath.Join(dir, "tables", "audit_logs", "parts", "part-000001")
+	if _, err := os.Stat(filepath.Join(partDir, "columns.zst")); err != nil {
+		cat.Close()
+		t.Fatalf("expected columns.zst in columnar part: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(partDir, "docs.zst")); !os.IsNotExist(err) {
+		cat.Close()
+		t.Fatalf("expected docs.zst to be omitted in columnar layout")
+	}
+	if res, err := cat.Exec(`VERIFY audit_logs`); err != nil || res.Verified == nil || !*res.Verified {
+		cat.Close()
+		t.Fatalf("expected VERIFY true on columnar append_only part, got %+v err=%v", res, err)
+	}
+	if res, err := cat.Exec(`SELECT severity, COUNT(*) AS cnt, AVG(score) AS avg_score FROM audit_logs GROUP BY severity ORDER BY cnt DESC`); err != nil || res.Count != 2 || res.Rows[0]["severity"] != "HIGH" {
+		cat.Close()
+		t.Fatalf("unexpected columnar GROUP BY: %+v err=%v", res, err)
+	}
+	if _, err := cat.Exec(`UPDATE audit_logs SET severity = 'LOW' WHERE key = 'a1'`); err == nil {
+		cat.Close()
+		t.Fatalf("expected UPDATE to be rejected on append_only table")
+	}
+
+	// 3. Insert, Update & Compact on mutable/row table
+	if _, err := cat.Exec(`
+		INSERT INTO findings (key, pkg, payload) VALUES ('f1', 'log4j', 'Log4Shell RCE');
+		UPDATE findings SET pkg = 'log4j-core' WHERE key = 'f1';
+		COMPACT findings;
+	`); err != nil {
+		cat.Close()
+		t.Fatalf("findings insert/update/compact: %v", err)
+	}
+	segDir := filepath.Join(dir, "tables", "findings", "segments", "seg-000001")
+	if _, err := os.Stat(filepath.Join(segDir, "docs.zst")); err != nil {
+		cat.Close()
+		t.Fatalf("expected docs.zst in row segment: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(segDir, "columns.zst")); !os.IsNotExist(err) {
+		cat.Close()
+		t.Fatalf("expected columns.zst to be omitted in row layout")
+	}
+
+	// 4. SHOW TABLES & DESCRIBE & Reopen persistence
+	showRes, err := cat.Exec(`SHOW TABLES`)
+	if err != nil || showRes.Count != 2 {
+		cat.Close()
+		t.Fatalf("expected 2 tables in SHOW TABLES, got %+v err=%v", showRes, err)
+	}
+	descRes, err := cat.Exec(`DESCRIBE audit_logs`)
+	if err != nil || descRes.Rows[0]["mode"] != "append_only" || descRes.Rows[0]["layout"] != "columnar" {
+		cat.Close()
+		t.Fatalf("unexpected DESCRIBE audit_logs: %+v err=%v", descRes, err)
+	}
+	if err := cat.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cat2, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatalf("reopen catalog: %v", err)
+	}
+	defer cat2.Close()
+
+	resReopen, err := cat2.Exec(`SELECT COUNT(*) AS cnt FROM audit_logs`)
+	if err != nil || resReopen.Rows[0]["cnt"] != 3 {
+		t.Fatalf("expected 3 rows in audit_logs after reopen, got %+v err=%v", resReopen, err)
+	}
+	if _, err := cat2.Exec(`DROP TABLE findings`); err != nil {
+		t.Fatalf("DROP TABLE: %v", err)
+	}
+	showAfter, err := cat2.Exec(`SHOW TABLES`)
+	if err != nil || showAfter.Count != 1 {
+		t.Fatalf("expected 1 table after DROP TABLE, got %+v err=%v", showAfter, err)
 	}
 }

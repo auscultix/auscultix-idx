@@ -304,3 +304,16 @@ func (r *Reader) ReadColumn(name string) (*ColumnData, error) {
 		Zone: cm.Zone,
 	}, nil
 }
+
+// ColumnNames returns all column names stored in this columnar reader.
+func (r *Reader) ColumnNames() []string {
+	if r == nil {
+		return nil
+	}
+	names := make([]string, 0, len(r.meta.Columns))
+	for name := range r.meta.Columns {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}

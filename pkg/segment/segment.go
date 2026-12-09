@@ -14,6 +14,7 @@ import (
 
 	"auscultix-idx/pkg/bloom"
 	"auscultix-idx/pkg/columnar"
+	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/posting"
 	"github.com/klauspost/compress/zstd"
 )
@@ -27,8 +28,17 @@ type Document struct {
 	Payload []byte            `json:"payload,omitempty"`
 }
 
+type Layout string
+
+const (
+	LayoutHybrid   Layout = "hybrid"
+	LayoutRow      Layout = "row"
+	LayoutColumnar Layout = "columnar"
+)
+
 type Meta struct {
 	ID              string `json:"id"`
+	Layout          Layout `json:"layout,omitempty"`
 	DocCount        int    `json:"docCount"`
 	TermCount       int    `json:"termCount"`
 	RawBytes        int64  `json:"rawBytes"`
@@ -78,11 +88,33 @@ func HashKey(key string) uint64 {
 	return h
 }
 
-// Write builds an immutable segment at dir from sorted docs and term->postings map.
+// Write builds an immutable segment at dir using the default hybrid (row + columnar) layout.
 func Write(dir, id string, docs []Document, inverted map[string][]posting.Entry) (*Meta, error) {
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	return WriteWithOptions(dir, id, docs, inverted, LayoutHybrid)
+}
+
+// WriteWithOptions builds an immutable segment at dir with the specified storage layout
+// (hybrid, row, or columnar). All files are staged in a temporary directory, fsynced,
+// and atomically renamed into place.
+func WriteWithOptions(dir, id string, docs []Document, inverted map[string][]posting.Entry, layout Layout) (*Meta, error) {
+	if layout == "" {
+		layout = LayoutHybrid
+	}
+	parentDir := filepath.Dir(dir)
+	if err := os.MkdirAll(parentDir, 0755); err != nil {
 		return nil, err
 	}
+	tmpDir := fmt.Sprintf("%s.tmp.%d", dir, os.Getpid())
+	_ = os.RemoveAll(tmpDir)
+	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
 	sort.Slice(docs, func(i, j int) bool { return docs[i].ID < docs[j].ID })
 
 	// 1. Write Zstd-compressed unstructured payload blocks + doc index
@@ -92,75 +124,99 @@ func Write(dir, id string, docs []Document, inverted map[string][]posting.Entry)
 	}
 	defer enc.Close()
 
-	docsF, err := os.Create(filepath.Join(dir, "docs.zst"))
-	if err != nil {
-		return nil, err
-	}
-	defer docsF.Close()
-
 	var locs []docLoc
 	var keys []keyLoc
 	var rawTotal int64
-	var curBlk []byte
-	var blkDocs []Document
 	var blkOffset uint64
 
-	flushBlock := func() error {
-		if len(blkDocs) == 0 {
+	if layout != LayoutColumnar {
+		docsF, err := os.Create(filepath.Join(tmpDir, "docs.zst"))
+		if err != nil {
+			return nil, err
+		}
+		docsClosed := false
+		defer func() {
+			if !docsClosed {
+				_ = docsF.Close()
+			}
+		}()
+
+		var curBlk []byte
+		var blkDocs []Document
+		flushBlock := func() error {
+			if len(blkDocs) == 0 {
+				return nil
+			}
+			comp := enc.EncodeAll(curBlk, nil)
+			if _, err := docsF.Write(comp); err != nil {
+				return err
+			}
+			for idx, doc := range blkDocs {
+				kh := uint64(0)
+				if doc.Key != "" {
+					kh = HashKey(doc.Key)
+					keys = append(keys, keyLoc{KeyHash: kh, DocID: doc.ID})
+				}
+				locs = append(locs, docLoc{
+					DocID:       doc.ID,
+					KeyHash:     kh,
+					BlockOffset: blkOffset,
+					BlockLen:    uint32(len(comp)),
+					IndexInBlk:  uint16(idx),
+				})
+			}
+			blkOffset += uint64(len(comp))
+			curBlk = curBlk[:0]
+			blkDocs = blkDocs[:0]
 			return nil
 		}
-		comp := enc.EncodeAll(curBlk, nil)
-		if _, err := docsF.Write(comp); err != nil {
-			return err
+
+		var hdr [14]byte
+		for _, d := range docs {
+			metaObj := struct {
+				Key    string            `json:"k,omitempty"`
+				Fields map[string]string `json:"f,omitempty"`
+			}{Key: d.Key, Fields: d.Fields}
+			metaBytes, _ := json.Marshal(metaObj)
+			if string(metaBytes) == "{}" {
+				metaBytes = nil
+			}
+			rawTotal += int64(len(d.Payload) + len(metaBytes))
+
+			binary.LittleEndian.PutUint64(hdr[0:8], d.ID)
+			binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(d.Payload)))
+			binary.LittleEndian.PutUint16(hdr[12:14], uint16(len(metaBytes)))
+			curBlk = append(curBlk, hdr[:]...)
+			curBlk = append(curBlk, d.Payload...)
+			curBlk = append(curBlk, metaBytes...)
+			blkDocs = append(blkDocs, d)
+
+			if len(curBlk) >= docBlockTargetBytes {
+				if err := flushBlock(); err != nil {
+					return nil, err
+				}
+			}
 		}
-		for idx, doc := range blkDocs {
+		if err := flushBlock(); err != nil {
+			return nil, err
+		}
+		if err := docsF.Sync(); err != nil {
+			return nil, err
+		}
+		if err := docsF.Close(); err != nil {
+			return nil, err
+		}
+		docsClosed = true
+	} else {
+		for _, d := range docs {
+			rawTotal += int64(len(d.Payload))
 			kh := uint64(0)
-			if doc.Key != "" {
-				kh = HashKey(doc.Key)
-				keys = append(keys, keyLoc{KeyHash: kh, DocID: doc.ID})
+			if d.Key != "" {
+				kh = HashKey(d.Key)
+				keys = append(keys, keyLoc{KeyHash: kh, DocID: d.ID})
 			}
-			locs = append(locs, docLoc{
-				DocID:       doc.ID,
-				KeyHash:     kh,
-				BlockOffset: blkOffset,
-				BlockLen:    uint32(len(comp)),
-				IndexInBlk:  uint16(idx),
-			})
+			locs = append(locs, docLoc{DocID: d.ID, KeyHash: kh})
 		}
-		blkOffset += uint64(len(comp))
-		curBlk = curBlk[:0]
-		blkDocs = blkDocs[:0]
-		return nil
-	}
-
-	var hdr [14]byte
-	for _, d := range docs {
-		metaObj := struct {
-			Key    string            `json:"k,omitempty"`
-			Fields map[string]string `json:"f,omitempty"`
-		}{Key: d.Key, Fields: d.Fields}
-		metaBytes, _ := json.Marshal(metaObj)
-		if string(metaBytes) == "{}" {
-			metaBytes = nil
-		}
-		rawTotal += int64(len(d.Payload) + len(metaBytes))
-
-		binary.LittleEndian.PutUint64(hdr[0:8], d.ID)
-		binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(d.Payload)))
-		binary.LittleEndian.PutUint16(hdr[12:14], uint16(len(metaBytes)))
-		curBlk = append(curBlk, hdr[:]...)
-		curBlk = append(curBlk, d.Payload...)
-		curBlk = append(curBlk, metaBytes...)
-		blkDocs = append(blkDocs, d)
-
-		if len(curBlk) >= docBlockTargetBytes {
-			if err := flushBlock(); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if err := flushBlock(); err != nil {
-		return nil, err
 	}
 
 	// Write docidx.dat
@@ -174,7 +230,7 @@ func Write(dir, id string, docs []Document, inverted map[string][]posting.Entry)
 		docIdxBuf = append(docIdxBuf, locRow[:]...)
 	}
 	docIdxComp := enc.EncodeAll(docIdxBuf, nil)
-	if err := os.WriteFile(filepath.Join(dir, "docidx.zst"), docIdxComp, 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, "docidx.zst"), docIdxComp, 0644); err != nil {
 		return nil, err
 	}
 	docIdxCompLen := int64(len(docIdxComp))
@@ -194,86 +250,116 @@ func Write(dir, id string, docs []Document, inverted map[string][]posting.Entry)
 		keyIdxBuf = append(keyIdxBuf, kRow[:]...)
 	}
 	keyIdxComp := enc.EncodeAll(keyIdxBuf, nil)
-	if err := os.WriteFile(filepath.Join(dir, "keyidx.zst"), keyIdxComp, 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, "keyidx.zst"), keyIdxComp, 0644); err != nil {
 		return nil, err
 	}
 	docIdxCompLen += int64(len(keyIdxComp))
 
-	// 2. Write Bloom + Sorted Term Dictionary + Delta-Varint Postings
-	terms := make([]string, 0, len(inverted))
-	for t := range inverted {
-		terms = append(terms, t)
-	}
-	sort.Strings(terms)
-
-	bf := bloom.New(len(terms))
-	postF, err := os.Create(filepath.Join(dir, "postings.dat"))
-	if err != nil {
-		return nil, err
-	}
-	defer postF.Close()
-
-	var dictBuf []byte
+	// 2. Write Bloom + Sorted Term Dictionary + Delta-Varint Postings (row / hybrid)
+	var terms []string
 	var postOff uint64
-	var tmp8 [8]byte
-	for _, term := range terms {
-		bf.Add([]byte(term))
-		plist := inverted[term]
-		sort.Slice(plist, func(i, j int) bool { return plist[i].DocID < plist[j].DocID })
-		encoded := posting.Encode(plist)
-		if _, err := postF.Write(encoded); err != nil {
+	var termsComp, bloomBytes []byte
+	if layout != LayoutColumnar {
+		terms = make([]string, 0, len(inverted))
+		for t := range inverted {
+			terms = append(terms, t)
+		}
+		sort.Strings(terms)
+
+		bf := bloom.New(len(terms))
+		postF, err := os.Create(filepath.Join(tmpDir, "postings.dat"))
+		if err != nil {
 			return nil, err
 		}
+		postClosed := false
+		defer func() {
+			if !postClosed {
+				_ = postF.Close()
+			}
+		}()
 
-		// [termLen(2B)][term][offset(8B)][len(4B)][df(4B)]
-		binary.LittleEndian.PutUint16(tmp8[0:2], uint16(len(term)))
-		dictBuf = append(dictBuf, tmp8[0:2]...)
-		dictBuf = append(dictBuf, term...)
-		binary.LittleEndian.PutUint64(tmp8[0:8], postOff)
-		dictBuf = append(dictBuf, tmp8[0:8]...)
-		binary.LittleEndian.PutUint32(tmp8[0:4], uint32(len(encoded)))
-		dictBuf = append(dictBuf, tmp8[0:4]...)
-		binary.LittleEndian.PutUint32(tmp8[0:4], uint32(len(plist)))
-		dictBuf = append(dictBuf, tmp8[0:4]...)
+		var dictBuf []byte
+		var tmp8 [8]byte
+		for _, term := range terms {
+			bf.Add([]byte(term))
+			plist := inverted[term]
+			sort.Slice(plist, func(i, j int) bool { return plist[i].DocID < plist[j].DocID })
+			encoded := posting.Encode(plist)
+			if _, err := postF.Write(encoded); err != nil {
+				return nil, err
+			}
 
-		postOff += uint64(len(encoded))
-	}
+			// [termLen(2B)][term][offset(8B)][len(4B)][df(4B)]
+			binary.LittleEndian.PutUint16(tmp8[0:2], uint16(len(term)))
+			dictBuf = append(dictBuf, tmp8[0:2]...)
+			dictBuf = append(dictBuf, term...)
+			binary.LittleEndian.PutUint64(tmp8[0:8], postOff)
+			dictBuf = append(dictBuf, tmp8[0:8]...)
+			binary.LittleEndian.PutUint32(tmp8[0:4], uint32(len(encoded)))
+			dictBuf = append(dictBuf, tmp8[0:4]...)
+			binary.LittleEndian.PutUint32(tmp8[0:4], uint32(len(plist)))
+			dictBuf = append(dictBuf, tmp8[0:4]...)
 
-	bloomBytes := bf.MarshalBinary()
-	termsComp := enc.EncodeAll(dictBuf, nil)
-	if err := os.WriteFile(filepath.Join(dir, "bloom.bin"), bloomBytes, 0644); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "terms.zst"), termsComp, 0644); err != nil {
-		return nil, err
+			postOff += uint64(len(encoded))
+		}
+		if err := postF.Sync(); err != nil {
+			return nil, err
+		}
+		if err := postF.Close(); err != nil {
+			return nil, err
+		}
+		postClosed = true
+
+		bloomBytes = bf.MarshalBinary()
+		termsComp = enc.EncodeAll(dictBuf, nil)
+		if err := os.WriteFile(filepath.Join(tmpDir, "bloom.bin"), bloomBytes, 0644); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "terms.zst"), termsComp, 0644); err != nil {
+			return nil, err
+		}
 	}
 
 	// 3. Write Columnar Zstd blocks + ZoneMaps (colmeta.json + columns.zst)
-	colRows := make([]columnar.RowInput, len(docs))
-	for i, d := range docs {
-		colRows[i] = columnar.RowInput{
-			DocID:   d.ID,
-			Key:     d.Key,
-			Fields:  d.Fields,
-			Payload: d.Payload,
+	var colBytes int64
+	if layout != LayoutRow {
+		colRows := make([]columnar.RowInput, len(docs))
+		for i, d := range docs {
+			colRows[i] = columnar.RowInput{
+				DocID:   d.ID,
+				Key:     d.Key,
+				Fields:  d.Fields,
+				Payload: d.Payload,
+			}
+		}
+		var err error
+		colBytes, err = columnar.Write(tmpDir, colRows)
+		if err != nil {
+			return nil, err
 		}
 	}
-	if _, err := columnar.Write(dir, colRows); err != nil {
-		return nil, err
-	}
 
-	compTotal := int64(blkOffset) + int64(postOff) + int64(len(termsComp)) + docIdxCompLen + int64(len(bloomBytes))
+	compTotal := int64(blkOffset) + int64(postOff) + int64(len(termsComp)) + docIdxCompLen + int64(len(bloomBytes)) + colBytes
 	meta := Meta{
 		ID:              id,
+		Layout:          layout,
 		DocCount:        len(docs),
 		TermCount:       len(terms),
 		RawBytes:        rawTotal,
 		CompressedBytes: compTotal,
 	}
 	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
-	if err := os.WriteFile(filepath.Join(dir, "meta.json"), metaBytes, 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, "meta.json"), metaBytes, 0644); err != nil {
 		return nil, err
 	}
+	if err := fsutil.SyncAllFiles(tmpDir); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpDir, dir); err != nil {
+		return nil, err
+	}
+	_ = fsutil.SyncDir(parentDir)
+	committed = true
 	return &meta, nil
 }
 
@@ -288,13 +374,8 @@ func Open(dir string) (*Reader, error) {
 		return nil, err
 	}
 
-	bfBytes, err := os.ReadFile(filepath.Join(dir, "bloom.bin"))
-	if err != nil {
-		return nil, err
-	}
-	bf, err := bloom.UnmarshalBinary(bfBytes)
-	if err != nil {
-		return nil, err
+	if meta.Layout == "" {
+		meta.Layout = LayoutHybrid
 	}
 
 	dec, err := zstd.NewReader(nil)
@@ -302,30 +383,45 @@ func Open(dir string) (*Reader, error) {
 		return nil, err
 	}
 
-	dictComp, err := os.ReadFile(filepath.Join(dir, "terms.zst"))
-	if err != nil {
-		dec.Close()
-		return nil, err
-	}
-	dictRaw, err := dec.DecodeAll(dictComp, nil)
-	if err != nil {
-		dec.Close()
-		return nil, err
-	}
-	terms := make([]termEntry, 0, meta.TermCount)
-	for pos := 0; pos+2 <= len(dictRaw); {
-		tLen := int(binary.LittleEndian.Uint16(dictRaw[pos : pos+2]))
-		pos += 2
-		if pos+tLen+16 > len(dictRaw) {
-			break
+	var bf *bloom.Filter
+	var terms []termEntry
+	if meta.Layout != LayoutColumnar {
+		bfBytes, err := os.ReadFile(filepath.Join(dir, "bloom.bin"))
+		if err != nil {
+			dec.Close()
+			return nil, err
 		}
-		term := string(dictRaw[pos : pos+tLen])
-		pos += tLen
-		off := binary.LittleEndian.Uint64(dictRaw[pos : pos+8])
-		length := binary.LittleEndian.Uint32(dictRaw[pos+8 : pos+12])
-		df := binary.LittleEndian.Uint32(dictRaw[pos+12 : pos+16])
-		pos += 16
-		terms = append(terms, termEntry{Term: term, Offset: off, Length: length, DF: df})
+		bf, err = bloom.UnmarshalBinary(bfBytes)
+		if err != nil {
+			dec.Close()
+			return nil, err
+		}
+
+		dictComp, err := os.ReadFile(filepath.Join(dir, "terms.zst"))
+		if err != nil {
+			dec.Close()
+			return nil, err
+		}
+		dictRaw, err := dec.DecodeAll(dictComp, nil)
+		if err != nil {
+			dec.Close()
+			return nil, err
+		}
+		terms = make([]termEntry, 0, meta.TermCount)
+		for pos := 0; pos+2 <= len(dictRaw); {
+			tLen := int(binary.LittleEndian.Uint16(dictRaw[pos : pos+2]))
+			pos += 2
+			if pos+tLen+16 > len(dictRaw) {
+				break
+			}
+			term := string(dictRaw[pos : pos+tLen])
+			pos += tLen
+			off := binary.LittleEndian.Uint64(dictRaw[pos : pos+8])
+			length := binary.LittleEndian.Uint32(dictRaw[pos+8 : pos+12])
+			df := binary.LittleEndian.Uint32(dictRaw[pos+12 : pos+16])
+			pos += 16
+			terms = append(terms, termEntry{Term: term, Offset: off, Length: length, DF: df})
+		}
 	}
 
 	idxComp, err := os.ReadFile(filepath.Join(dir, "docidx.zst"))
@@ -361,15 +457,19 @@ func Open(dir string) (*Reader, error) {
 		}
 	}
 
-	postF, err := os.Open(filepath.Join(dir, "postings.dat"))
-	if err != nil {
-		return nil, err
-	}
-	docsF, err := os.Open(filepath.Join(dir, "docs.zst"))
-	if err != nil {
-		_ = postF.Close()
-		dec.Close()
-		return nil, err
+	var postF, docsF *os.File
+	if meta.Layout != LayoutColumnar {
+		postF, err = os.Open(filepath.Join(dir, "postings.dat"))
+		if err != nil {
+			dec.Close()
+			return nil, err
+		}
+		docsF, err = os.Open(filepath.Join(dir, "docs.zst"))
+		if err != nil {
+			_ = postF.Close()
+			dec.Close()
+			return nil, err
+		}
 	}
 
 	dead := map[uint64]bool{}
@@ -379,7 +479,10 @@ func Open(dir string) (*Reader, error) {
 		}
 	}
 
-	colsReader, _ := columnar.Open(dir)
+	var colsReader *columnar.Reader
+	if meta.Layout != LayoutRow {
+		colsReader, _ = columnar.Open(dir)
+	}
 
 	return &Reader{
 		Dir:     dir,
@@ -413,6 +516,9 @@ func (r *Reader) Close() {
 
 // LookupTerm checks Bloom filter first, then binary-searches Terms and decodes the posting list.
 func (r *Reader) LookupTerm(term string) ([]posting.Entry, error) {
+	if r.Bloom == nil || r.postF == nil {
+		return nil, nil
+	}
 	if !r.Bloom.MayContain([]byte(term)) {
 		return nil, nil
 	}
@@ -442,6 +548,9 @@ func (r *Reader) LookupTerm(term string) ([]posting.Entry, error) {
 
 // LookupPrefix returns unioned postings for all terms starting with prefix.
 func (r *Reader) LookupPrefix(prefix string) ([]posting.Entry, error) {
+	if r.postF == nil || len(r.Terms) == 0 {
+		return nil, nil
+	}
 	idx := sort.Search(len(r.Terms), func(i int) bool {
 		return r.Terms[i].Term >= prefix
 	})
@@ -468,7 +577,7 @@ func (r *Reader) LookupPrefix(prefix string) ([]posting.Entry, error) {
 
 // GetDoc binary-searches docidx.dat and decompresses only the single Zstd block holding docID.
 func (r *Reader) GetDoc(docID uint64) (*Document, bool, error) {
-	if r.Dead[docID] {
+	if r.Dead[docID] || r.docsF == nil {
 		return nil, false, nil
 	}
 	idx := sort.Search(len(r.Docs), func(i int) bool {
@@ -570,6 +679,9 @@ func (r *Reader) MarkDeleted(docID uint64) error {
 
 // AllLiveDocs decompresses all blocks sequentially (used during Compaction).
 func (r *Reader) AllLiveDocs() ([]Document, error) {
+	if r.docsF == nil {
+		return r.allLiveDocsFromColumnar()
+	}
 	var out []Document
 	seenBlk := map[uint64]bool{}
 	for _, loc := range r.Docs {
@@ -609,6 +721,35 @@ func (r *Reader) AllLiveDocs() ([]Document, error) {
 			}
 			pos += pLen + mLen
 		}
+	}
+	return out, nil
+}
+
+func (r *Reader) allLiveDocsFromColumnar() ([]Document, error) {
+	if r.Cols == nil {
+		return nil, nil
+	}
+	out := make([]Document, 0, len(r.Docs))
+	colCache := map[string]*columnar.ColumnData{}
+	for _, name := range r.Cols.ColumnNames() {
+		if cd, err := r.Cols.ReadColumn(name); err == nil {
+			colCache[name] = cd
+		}
+	}
+	for i, loc := range r.Docs {
+		if r.Dead[loc.DocID] {
+			continue
+		}
+		fields := make(map[string]string, len(colCache))
+		for name, cd := range colCache {
+			if val, ok := cd.ValueAt(i); ok {
+				fields[name] = val
+			}
+		}
+		out = append(out, Document{
+			ID:     loc.DocID,
+			Fields: fields,
+		})
 	}
 	return out, nil
 }

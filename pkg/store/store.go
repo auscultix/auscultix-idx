@@ -15,15 +15,27 @@ import (
 	"strings"
 	"sync"
 
+	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/posting"
 	"auscultix-idx/pkg/segment"
 	"auscultix-idx/pkg/tokenizer"
 )
 
-const defaultFlushDocs = 10000
+const (
+	defaultFlushDocs = 10000
+	manifestVersion  = 1
+)
+
+type Manifest struct {
+	Version  int      `json:"version"`
+	SegSeq   int      `json:"segSeq"`
+	NextID   uint64   `json:"nextId"`
+	Segments []string `json:"segments"`
+}
 
 type Options struct {
 	FlushThresholdDocs int
+	Layout             segment.Layout
 }
 
 type Stats struct {
@@ -49,6 +61,7 @@ type Store struct {
 	mu       sync.RWMutex
 	dir      string
 	opts     Options
+	lock     *fsutil.Lock
 	walF     *os.File
 	nextID   uint64
 	memDocs  map[uint64]segment.Document
@@ -63,13 +76,22 @@ func Open(dir string, opts Options) (*Store, error) {
 	if opts.FlushThresholdDocs <= 0 {
 		opts.FlushThresholdDocs = defaultFlushDocs
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "segments"), 0755); err != nil {
+	segRoot := filepath.Join(dir, "segments")
+	if err := os.MkdirAll(segRoot, 0755); err != nil {
 		return nil, err
 	}
+	lock, err := fsutil.AcquireLock(filepath.Join(dir, "LOCK"))
+	if err != nil {
+		return nil, err
+	}
+
+	fsutil.CleanupTempEntries(dir)
+	fsutil.CleanupTempEntries(segRoot)
 
 	s := &Store{
 		dir:      dir,
 		opts:     opts,
+		lock:     lock,
 		nextID:   1,
 		memDocs:  map[uint64]segment.Document{},
 		memIndex: map[string][]posting.Entry{},
@@ -77,17 +99,73 @@ func Open(dir string, opts Options) (*Store, error) {
 		memKeys:  map[string]uint64{},
 	}
 
-	// Load existing immutable segments
-	entries, err := os.ReadDir(filepath.Join(dir, "segments"))
-	if err == nil {
+	cleanupOnErr := func() {
+		for _, r := range s.segments {
+			r.Close()
+		}
+		if s.lock != nil {
+			_ = s.lock.Release()
+		}
+	}
+
+	// Load committed segments from MANIFEST.json if present, otherwise scan segments/ (legacy migration).
+	manifestPath := filepath.Join(dir, "MANIFEST.json")
+	if mRaw, err := os.ReadFile(manifestPath); err == nil {
+		var m Manifest
+		if err := json.Unmarshal(mRaw, &m); err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("corrupt MANIFEST.json: %w", err)
+		}
+		s.segSeq = m.SegSeq
+		if m.NextID > s.nextID {
+			s.nextID = m.NextID
+		}
+		active := make(map[string]bool, len(m.Segments))
+		for _, segName := range m.Segments {
+			active[segName] = true
+			r, err := segment.Open(filepath.Join(segRoot, segName))
+			if err != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("open manifest segment %s: %w", segName, err)
+			}
+			s.segments = append(s.segments, r)
+			var seq int
+			_, _ = fmt.Sscanf(segName, "seg-%d", &seq)
+			if seq > s.segSeq {
+				s.segSeq = seq
+			}
+			for _, d := range r.Docs {
+				if d.DocID >= s.nextID {
+					s.nextID = d.DocID + 1
+				}
+			}
+		}
+		// Garbage-collect orphan segments left behind by interrupted flush/compaction
+		if entries, err := os.ReadDir(segRoot); err == nil {
+			for _, e := range entries {
+				if e.IsDir() && strings.HasPrefix(e.Name(), "seg-") && !active[e.Name()] {
+					_ = os.RemoveAll(filepath.Join(segRoot, e.Name()))
+				}
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		cleanupOnErr()
+		return nil, fmt.Errorf("read MANIFEST.json: %w", err)
+	} else {
+		entries, err := os.ReadDir(segRoot)
+		if err != nil {
+			cleanupOnErr()
+			return nil, err
+		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, e := range entries {
 			if !e.IsDir() || !strings.HasPrefix(e.Name(), "seg-") {
 				continue
 			}
-			r, err := segment.Open(filepath.Join(dir, "segments", e.Name()))
+			r, err := segment.Open(filepath.Join(segRoot, e.Name()))
 			if err != nil {
-				continue
+				cleanupOnErr()
+				return nil, fmt.Errorf("open segment %s: %w", e.Name(), err)
 			}
 			s.segments = append(s.segments, r)
 			var seq int
@@ -101,20 +179,46 @@ func Open(dir string, opts Options) (*Store, error) {
 				}
 			}
 		}
+		if len(s.segments) > 0 {
+			if err := s.writeManifestLocked(); err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+		}
 	}
 
 	// Replay WAL if present
 	walPath := filepath.Join(dir, "wal.log")
 	if err := s.replayWAL(walPath); err != nil {
+		cleanupOnErr()
 		return nil, err
 	}
 
 	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
+		cleanupOnErr()
 		return nil, err
 	}
 	s.walF = wf
 	return s, nil
+}
+
+func (s *Store) writeManifestLocked() error {
+	names := make([]string, len(s.segments))
+	for i, seg := range s.segments {
+		names[i] = filepath.Base(seg.Dir)
+	}
+	m := Manifest{
+		Version:  manifestVersion,
+		SegSeq:   s.segSeq,
+		NextID:   s.nextID,
+		Segments: names,
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteFileAtomic(filepath.Join(s.dir, "MANIFEST.json"), raw, 0644)
 }
 
 func (s *Store) Close() error {
@@ -128,6 +232,10 @@ func (s *Store) Close() error {
 		r.Close()
 	}
 	s.segments = nil
+	if s.lock != nil {
+		_ = s.lock.Release()
+		s.lock = nil
+	}
 	return nil
 }
 
@@ -257,7 +365,7 @@ func (s *Store) flushLocked() error {
 		return nil
 	}
 
-	if _, err := segment.Write(segDir, segID, docs, s.memIndex); err != nil {
+	if _, err := segment.WriteWithOptions(segDir, segID, docs, s.memIndex, s.opts.Layout); err != nil {
 		return err
 	}
 	r, err := segment.Open(segDir)
@@ -265,6 +373,9 @@ func (s *Store) flushLocked() error {
 		return err
 	}
 	s.segments = append(s.segments, r)
+	if err := s.writeManifestLocked(); err != nil {
+		return err
+	}
 
 	// Reset MemTable & truncate WAL
 	s.memDocs = map[uint64]segment.Document{}
@@ -310,16 +421,18 @@ func (s *Store) Compact() error {
 	}
 
 	inverted := map[string][]posting.Entry{}
-	for _, d := range allDocs {
-		for tok, freq := range tokenizer.Tokenize(d.Payload, d.Fields) {
-			inverted[tok] = append(inverted[tok], posting.Entry{DocID: d.ID, Freq: freq})
+	if s.opts.Layout != segment.LayoutColumnar {
+		for _, d := range allDocs {
+			for tok, freq := range tokenizer.Tokenize(d.Payload, d.Fields) {
+				inverted[tok] = append(inverted[tok], posting.Entry{DocID: d.ID, Freq: freq})
+			}
 		}
 	}
 
 	s.segSeq++
 	newID := fmt.Sprintf("seg-%06d", s.segSeq)
 	newDir := filepath.Join(s.dir, "segments", newID)
-	if _, err := segment.Write(newDir, newID, allDocs, inverted); err != nil {
+	if _, err := segment.WriteWithOptions(newDir, newID, allDocs, inverted, s.opts.Layout); err != nil {
 		return err
 	}
 	newReader, err := segment.Open(newDir)
@@ -329,6 +442,11 @@ func (s *Store) Compact() error {
 
 	oldSegs := s.segments
 	s.segments = []*segment.Reader{newReader}
+	if err := s.writeManifestLocked(); err != nil {
+		s.segments = oldSegs
+		newReader.Close()
+		return err
+	}
 	for _, old := range oldSegs {
 		oldDir := old.Dir
 		old.Close()

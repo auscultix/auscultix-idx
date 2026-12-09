@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/posting"
 	"auscultix-idx/pkg/segment"
 	"auscultix-idx/pkg/store"
@@ -27,6 +28,7 @@ const defaultPartDocs = 20000
 
 type Options struct {
 	PartThresholdDocs int
+	Layout            segment.Layout
 }
 
 type ChainLink struct {
@@ -46,6 +48,7 @@ type Log struct {
 	mu       sync.RWMutex
 	dir      string
 	opts     Options
+	lock     *fsutil.Lock
 	walF     *os.File
 	nextSeq  uint64
 	memDocs  []segment.Document
@@ -59,53 +62,94 @@ func Open(dir string, opts Options) (*Log, error) {
 	if opts.PartThresholdDocs <= 0 {
 		opts.PartThresholdDocs = defaultPartDocs
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "parts"), 0755); err != nil {
+	partsRoot := filepath.Join(dir, "parts")
+	if err := os.MkdirAll(partsRoot, 0755); err != nil {
 		return nil, err
 	}
+	lock, err := fsutil.AcquireLock(filepath.Join(dir, "LOCK"))
+	if err != nil {
+		return nil, err
+	}
+
+	fsutil.CleanupTempEntries(dir)
+	fsutil.CleanupTempEntries(partsRoot)
 
 	l := &Log{
 		dir:      dir,
 		opts:     opts,
+		lock:     lock,
 		nextSeq:  1,
 		memIndex: map[string][]posting.Entry{},
 	}
 
-	if chainRaw, err := os.ReadFile(filepath.Join(dir, "chain.json")); err == nil {
-		_ = json.Unmarshal(chainRaw, &l.chain)
+	cleanupOnErr := func() {
+		for _, r := range l.parts {
+			r.Close()
+		}
+		if l.lock != nil {
+			_ = l.lock.Release()
+		}
 	}
 
-	entries, err := os.ReadDir(filepath.Join(dir, "parts"))
-	if err == nil {
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-		for _, e := range entries {
-			if !e.IsDir() || !strings.HasPrefix(e.Name(), "part-") {
-				continue
-			}
-			r, err := segment.Open(filepath.Join(dir, "parts", e.Name()))
-			if err != nil {
-				continue
-			}
-			l.parts = append(l.parts, r)
-			var seq int
-			_, _ = fmt.Sscanf(e.Name(), "part-%d", &seq)
-			if seq > l.partSeq {
-				l.partSeq = seq
-			}
-			if len(r.Docs) > 0 {
-				last := r.Docs[len(r.Docs)-1].DocID
-				if last >= l.nextSeq {
-					l.nextSeq = last + 1
-				}
+	chainPath := filepath.Join(dir, "chain.json")
+	committedParts := map[string]bool{}
+	hasChain := false
+	if chainRaw, err := os.ReadFile(chainPath); err == nil {
+		if err := json.Unmarshal(chainRaw, &l.chain); err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("corrupt chain.json: %w", err)
+		}
+		hasChain = true
+		for _, link := range l.chain {
+			committedParts[link.PartID] = true
+		}
+	} else if !os.IsNotExist(err) {
+		cleanupOnErr()
+		return nil, fmt.Errorf("read chain.json: %w", err)
+	}
+
+	entries, err := os.ReadDir(partsRoot)
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "part-") {
+			continue
+		}
+		if hasChain && !committedParts[e.Name()] {
+			// Uncommitted part from interrupted seal before atomic chain.json write
+			_ = os.RemoveAll(filepath.Join(partsRoot, e.Name()))
+			continue
+		}
+		r, err := segment.Open(filepath.Join(partsRoot, e.Name()))
+		if err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("open part %s: %w", e.Name(), err)
+		}
+		l.parts = append(l.parts, r)
+		var seq int
+		_, _ = fmt.Sscanf(e.Name(), "part-%d", &seq)
+		if seq > l.partSeq {
+			l.partSeq = seq
+		}
+		if len(r.Docs) > 0 {
+			last := r.Docs[len(r.Docs)-1].DocID
+			if last >= l.nextSeq {
+				l.nextSeq = last + 1
 			}
 		}
 	}
 
 	walPath := filepath.Join(dir, "append.wal")
 	if err := l.replayWAL(walPath); err != nil {
+		cleanupOnErr()
 		return nil, err
 	}
 	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
+		cleanupOnErr()
 		return nil, err
 	}
 	l.walF = wf
@@ -123,6 +167,10 @@ func (l *Log) Close() error {
 		r.Close()
 	}
 	l.parts = nil
+	if l.lock != nil {
+		_ = l.lock.Release()
+		l.lock = nil
+	}
 	return nil
 }
 
@@ -192,7 +240,7 @@ func (l *Log) sealPartLocked() error {
 	partID := fmt.Sprintf("part-%06d", l.partSeq)
 	partDir := filepath.Join(l.dir, "parts", partID)
 
-	meta, err := segment.Write(partDir, partID, l.memDocs, l.memIndex)
+	meta, err := segment.WriteWithOptions(partDir, partID, l.memDocs, l.memIndex, l.opts.Layout)
 	if err != nil {
 		return err
 	}
@@ -217,7 +265,7 @@ func (l *Log) sealPartLocked() error {
 		DocCount: meta.DocCount,
 	})
 	chainBytes, _ := json.MarshalIndent(l.chain, "", "  ")
-	if err := os.WriteFile(filepath.Join(l.dir, "chain.json"), chainBytes, 0644); err != nil {
+	if err := fsutil.WriteFileAtomic(filepath.Join(l.dir, "chain.json"), chainBytes, 0644); err != nil {
 		return err
 	}
 
@@ -482,9 +530,29 @@ func (l *Log) replayWAL(walPath string) error {
 }
 
 func hashPartDir(partDir, prevHash string) (string, error) {
+	metaBytes, err := os.ReadFile(filepath.Join(partDir, "meta.json"))
+	if err != nil {
+		return "", err
+	}
+	var meta segment.Meta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		return "", err
+	}
+	if meta.Layout == "" {
+		meta.Layout = segment.LayoutHybrid
+	}
+
+	files := []string{"meta.json", "docidx.zst"}
+	if meta.Layout != segment.LayoutColumnar {
+		files = append(files, "bloom.bin", "terms.zst", "postings.dat", "docs.zst")
+	}
+	if meta.Layout != segment.LayoutRow {
+		files = append(files, "colmeta.json", "columns.zst")
+	}
+
 	h := sha256.New()
 	_, _ = h.Write([]byte(prevHash))
-	for _, name := range []string{"meta.json", "bloom.bin", "terms.zst", "postings.dat", "docidx.zst", "docs.zst", "colmeta.json", "columns.zst"} {
+	for _, name := range files {
 		f, err := os.Open(filepath.Join(partDir, name))
 		if err != nil {
 			return "", err

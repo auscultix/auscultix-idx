@@ -2,6 +2,8 @@ package store
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -103,5 +105,58 @@ func TestUnstructuredStorageInvertedIndexWALAndCompaction(t *testing.T) {
 	}
 	if _, ok, _ := st.GetByKey("comp:openssl"); ok {
 		t.Fatalf("expected comp:openssl to be deleted")
+	}
+}
+
+func TestStoreLockManifestAndCrashCleanup(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir, Options{FlushThresholdDocs: 10})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Exclusive directory lock prevents concurrent Open
+	if _, err := Open(dir, Options{}); err == nil {
+		t.Fatalf("expected second Open on locked directory to fail")
+	}
+
+	if _, err := st.Put("k1", []byte("hello world"), map[string]string{"env": "prod"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Simulate interrupted Flush/Compaction leaving .tmp and orphan seg-*
+	tmpDir := filepath.Join(dir, "segments", "seg-000099.tmp.12345")
+	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "partial"), []byte("junk"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	orphanDir := filepath.Join(dir, "segments", "seg-000098")
+	if err := os.MkdirAll(orphanDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("reopen after crash artifacts: %v", err)
+	}
+	defer st2.Close()
+
+	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+		t.Fatalf("expected leftover .tmp dir to be cleaned up")
+	}
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan seg-000098 not in MANIFEST.json to be cleaned up")
+	}
+	if got, ok, err := st2.GetByKey("k1"); err != nil || !ok || string(got.Payload) != "hello world" {
+		t.Fatalf("expected k1 after reopen, got ok=%v doc=%+v err=%v", ok, got, err)
 	}
 }

@@ -108,30 +108,40 @@ func ExecAll(target Target, sql string) ([]*Result, error) {
 	}
 	out := make([]*Result, 0, len(stmts))
 	for _, st := range stmts {
-		t0 := time.Now()
-		var res *Result
-		var execErr error
-		switch s := st.(type) {
-		case *SelectStmt:
-			res, execErr = execSelect(target, s)
-		case *InsertStmt:
-			res, execErr = execInsert(target, s)
-		case *UpdateStmt:
-			res, execErr = execUpdate(target, s)
-		case *DeleteStmt:
-			res, execErr = execDelete(target, s)
-		case *SimpleStmt:
-			res, execErr = execSimple(target, s)
-		default:
-			return nil, fmt.Errorf("unknown statement type")
+		res, err := execOne(target, st)
+		if err != nil {
+			return nil, err
 		}
-		if execErr != nil {
-			return nil, execErr
-		}
-		res.TookMs = float64(time.Since(t0).Microseconds()) / 1000.0
 		out = append(out, res)
 	}
 	return out, nil
+}
+
+func execOne(target Target, st any) (*Result, error) {
+	t0 := time.Now()
+	var res *Result
+	var execErr error
+	switch s := st.(type) {
+	case *SelectStmt:
+		res, execErr = execSelect(target, s)
+	case *InsertStmt:
+		res, execErr = execInsert(target, s)
+	case *UpdateStmt:
+		res, execErr = execUpdate(target, s)
+	case *DeleteStmt:
+		res, execErr = execDelete(target, s)
+	case *SimpleStmt:
+		res, execErr = execSimple(target, s)
+	case *CreateTableStmt:
+		res = &Result{Command: "CREATE TABLE"}
+	default:
+		return nil, fmt.Errorf("DDL statement requires Catalog.Exec: %T", st)
+	}
+	if execErr != nil {
+		return nil, execErr
+	}
+	res.TookMs = float64(time.Since(t0).Microseconds()) / 1000.0
+	return res, nil
 }
 
 func execSimple(target Target, s *SimpleStmt) (*Result, error) {

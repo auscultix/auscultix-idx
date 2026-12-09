@@ -188,8 +188,33 @@ type DeleteStmt struct {
 }
 
 type SimpleStmt struct {
-	Command string // CREATE | COMPACT | SEAL | VERIFY | STATS
+	Command string // COMPACT | SEAL | VERIFY | STATS
 	Table   string
+}
+
+type ColumnDef struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+type CreateTableStmt struct {
+	Table       string            `json:"table"`
+	IfNotExists bool              `json:"ifNotExists,omitempty"`
+	Columns     []ColumnDef       `json:"columns,omitempty"`
+	Mode        string            `json:"mode"`   // "mutable" | "append_only"
+	Layout      string            `json:"layout"` // "hybrid" | "row" | "columnar"
+	Options     map[string]string `json:"options,omitempty"`
+}
+
+type DropTableStmt struct {
+	Table    string
+	IfExists bool
+}
+
+type ShowTablesStmt struct{}
+
+type DescribeTableStmt struct {
+	Table string
 }
 
 type parser struct {
@@ -269,11 +294,13 @@ func (p *parser) parseOne() (any, error) {
 	case "DELETE":
 		return p.parseDelete()
 	case "CREATE":
-		p.next()
-		for p.pos < len(p.toks) && p.peekUpper() != ";" {
-			p.next()
-		}
-		return &SimpleStmt{Command: "CREATE"}, nil
+		return p.parseCreateTable()
+	case "DROP":
+		return p.parseDropTable()
+	case "SHOW":
+		return p.parseShow()
+	case "DESCRIBE", "DESC":
+		return p.parseDescribe()
 	case "COMPACT", "SEAL", "VERIFY", "STATS":
 		p.next()
 		tbl := ""
@@ -285,6 +312,181 @@ func (p *parser) parseOne() (any, error) {
 	default:
 		return nil, fmt.Errorf("unsupported SQL statement %q", kw)
 	}
+}
+
+func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
+	p.next() // CREATE
+	if !p.matchUpper("TABLE") {
+		return nil, fmt.Errorf("expected TABLE after CREATE")
+	}
+	st := &CreateTableStmt{
+		Mode:    "mutable",
+		Layout:  "hybrid",
+		Options: map[string]string{},
+	}
+	if p.matchUpper("IF") {
+		if !p.matchUpper("NOT") || !p.matchUpper("EXISTS") {
+			return nil, fmt.Errorf("expected IF NOT EXISTS")
+		}
+		st.IfNotExists = true
+	}
+	tblTok, ok := p.next()
+	if !ok || tblTok.val == ";" || tblTok.val == "(" {
+		return nil, fmt.Errorf("expected table name")
+	}
+	st.Table = strings.ToLower(tblTok.val)
+
+	// Optional column definitions: (col1 TYPE1, col2 TYPE2, ...)
+	if p.matchUpper("(") {
+		for p.pos < len(p.toks) && p.peekUpper() != ")" {
+			if p.matchUpper(",") {
+				continue
+			}
+			colTok, ok := p.next()
+			if !ok {
+				return nil, fmt.Errorf("unexpected EOF in column list")
+			}
+			colType := "STRING"
+			if nt, ok := p.peek(); ok && nt.val != "," && nt.val != ")" {
+				colType = strings.ToUpper(nt.val)
+				p.next()
+			}
+			st.Columns = append(st.Columns, ColumnDef{
+				Name: strings.ToLower(colTok.val),
+				Type: colType,
+			})
+		}
+		if err := p.expectSym(")"); err != nil {
+			return nil, err
+		}
+	}
+
+	// Optional storage clauses: WITH (mode='...', layout='...') or MODE=... / LAYOUT=... / ENGINE=...
+	for p.pos < len(p.toks) && p.peekUpper() != ";" {
+		kw := p.peekUpper()
+		switch kw {
+		case "WITH":
+			p.next()
+			if err := p.expectSym("("); err != nil {
+				return nil, err
+			}
+			for p.pos < len(p.toks) && p.peekUpper() != ")" {
+				if p.matchUpper(",") {
+					continue
+				}
+				kTok, ok := p.next()
+				if !ok {
+					return nil, fmt.Errorf("unexpected EOF in WITH options")
+				}
+				if err := p.expectSym("="); err != nil {
+					return nil, err
+				}
+				vTok, ok := p.next()
+				if !ok {
+					return nil, fmt.Errorf("expected option value for %s", kTok.val)
+				}
+				if err := applyTableOption(st, kTok.val, vTok.val); err != nil {
+					return nil, err
+				}
+			}
+			if err := p.expectSym(")"); err != nil {
+				return nil, err
+			}
+		case "MODE", "LAYOUT", "ENGINE":
+			p.next()
+			if err := p.expectSym("="); err != nil {
+				return nil, err
+			}
+			vTok, ok := p.next()
+			if !ok {
+				return nil, fmt.Errorf("expected value for %s", kw)
+			}
+			if err := applyTableOption(st, kw, vTok.val); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("unexpected token %q in CREATE TABLE", kw)
+		}
+	}
+	return st, nil
+}
+
+func applyTableOption(st *CreateTableStmt, key, val string) error {
+	k := strings.ToLower(strings.TrimSpace(key))
+	v := strings.ToLower(strings.TrimSpace(val))
+	st.Options[k] = v
+	switch k {
+	case "mode":
+		switch v {
+		case "mutable", "rw", "read_write":
+			st.Mode = "mutable"
+		case "append_only", "append-only", "appendonly", "worm":
+			st.Mode = "append_only"
+		default:
+			return fmt.Errorf("unsupported table mode %q (want mutable or append_only)", val)
+		}
+	case "layout", "format":
+		switch v {
+		case "hybrid", "row", "columnar":
+			st.Layout = v
+		default:
+			return fmt.Errorf("unsupported table layout %q (want hybrid, row, or columnar)", val)
+		}
+	case "engine":
+		switch v {
+		case "mutable", "store":
+			st.Mode = "mutable"
+		case "append_only", "append-only", "appendlog", "worm":
+			st.Mode = "append_only"
+		case "columnar":
+			st.Layout = "columnar"
+		case "row":
+			st.Layout = "row"
+		case "hybrid":
+			st.Layout = "hybrid"
+		default:
+			return fmt.Errorf("unsupported engine %q", val)
+		}
+	}
+	return nil
+}
+
+func (p *parser) parseDropTable() (*DropTableStmt, error) {
+	p.next() // DROP
+	if !p.matchUpper("TABLE") {
+		return nil, fmt.Errorf("expected TABLE after DROP")
+	}
+	st := &DropTableStmt{}
+	if p.matchUpper("IF") {
+		if !p.matchUpper("EXISTS") {
+			return nil, fmt.Errorf("expected IF EXISTS")
+		}
+		st.IfExists = true
+	}
+	tblTok, ok := p.next()
+	if !ok || tblTok.val == ";" {
+		return nil, fmt.Errorf("expected table name")
+	}
+	st.Table = strings.ToLower(tblTok.val)
+	return st, nil
+}
+
+func (p *parser) parseShow() (*ShowTablesStmt, error) {
+	p.next() // SHOW
+	if !p.matchUpper("TABLES") {
+		return nil, fmt.Errorf("expected TABLES after SHOW")
+	}
+	return &ShowTablesStmt{}, nil
+}
+
+func (p *parser) parseDescribe() (*DescribeTableStmt, error) {
+	p.next() // DESCRIBE / DESC
+	_ = p.matchUpper("TABLE")
+	tblTok, ok := p.next()
+	if !ok || tblTok.val == ";" {
+		return nil, fmt.Errorf("expected table name")
+	}
+	return &DescribeTableStmt{Table: strings.ToLower(tblTok.val)}, nil
 }
 
 func (p *parser) parseSelect() (*SelectStmt, error) {
