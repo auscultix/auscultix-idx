@@ -9,6 +9,15 @@ import (
 	"strings"
 )
 
+// SyncPolicy controls WAL fsync durability vs write throughput.
+type SyncPolicy string
+
+const (
+	SyncNever  SyncPolicy = "never"  // rely on OS page cache (fastest)
+	SyncBatch  SyncPolicy = "batch"  // fsync on Flush / Seal / AppendBatch
+	SyncAlways SyncPolicy = "always" // fsync every single WAL write
+)
+
 // WriteFileAtomic writes data to a temporary file, fsyncs it, and atomically
 // renames it into place so readers never observe a half-written file.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {

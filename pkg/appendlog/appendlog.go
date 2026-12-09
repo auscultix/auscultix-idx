@@ -29,6 +29,7 @@ const defaultPartDocs = 20000
 type Options struct {
 	PartThresholdDocs int
 	Layout            segment.Layout
+	SyncPolicy        fsutil.SyncPolicy
 }
 
 type ChainLink struct {
@@ -142,11 +143,37 @@ func Open(dir string, opts Options) (*Log, error) {
 		}
 	}
 
-	walPath := filepath.Join(dir, "append.wal")
-	if err := l.replayWAL(walPath); err != nil {
+	// Replay legacy append.wal and active generational WAL files (> l.partSeq);
+	// remove older WAL files already sealed in chain.json.
+	if err := l.replayWAL(filepath.Join(dir, "append.wal")); err != nil {
 		cleanupOnErr()
 		return nil, err
 	}
+	if walEntries, err := os.ReadDir(dir); err == nil {
+		var walFiles []string
+		for _, e := range walEntries {
+			if e.IsDir() || !strings.HasPrefix(e.Name(), "append-") || !strings.HasSuffix(e.Name(), ".wal") {
+				continue
+			}
+			var seq int
+			if _, err := fmt.Sscanf(e.Name(), "append-%d.wal", &seq); err == nil {
+				if seq <= l.partSeq {
+					_ = os.Remove(filepath.Join(dir, e.Name()))
+					continue
+				}
+				walFiles = append(walFiles, e.Name())
+			}
+		}
+		sort.Strings(walFiles)
+		for _, wfName := range walFiles {
+			if err := l.replayWAL(filepath.Join(dir, wfName)); err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+		}
+	}
+
+	walPath := filepath.Join(dir, fmt.Sprintf("append-%06d.wal", l.partSeq+1))
 	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		cleanupOnErr()
@@ -216,6 +243,11 @@ func (l *Log) AppendBatch(items []RecordInput) ([]uint64, error) {
 		if _, err := l.walF.Write(walBuf); err != nil {
 			return nil, err
 		}
+		if l.opts.SyncPolicy == fsutil.SyncAlways || l.opts.SyncPolicy == fsutil.SyncBatch {
+			if err := l.walF.Sync(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if len(l.memDocs) >= l.opts.PartThresholdDocs {
 		if err := l.sealPartLocked(); err != nil {
@@ -272,15 +304,19 @@ func (l *Log) sealPartLocked() error {
 	l.memDocs = nil
 	l.memIndex = map[string][]posting.Entry{}
 	if l.walF != nil {
+		if l.opts.SyncPolicy == fsutil.SyncBatch || l.opts.SyncPolicy == fsutil.SyncAlways {
+			_ = l.walF.Sync()
+		}
 		_ = l.walF.Close()
 	}
-	walPath := filepath.Join(l.dir, "append.wal")
-	_ = os.Remove(walPath)
-	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	newWalPath := filepath.Join(l.dir, fmt.Sprintf("append-%06d.wal", l.partSeq+1))
+	wf, err := os.OpenFile(newWalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		return err
 	}
 	l.walF = wf
+	_ = os.Remove(filepath.Join(l.dir, "append.wal"))
+	_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("append-%06d.wal", l.partSeq)))
 	return nil
 }
 
@@ -498,33 +534,48 @@ func (l *Log) replayWAL(walPath string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
+	var lastGoodOffset int64
+	needTruncate := false
 	var hdr [8]byte
 	for {
 		if _, err := io.ReadFull(f, hdr[:]); err != nil {
+			if err != io.EOF {
+				needTruncate = true
+			}
 			break
 		}
 		length := int(binary.LittleEndian.Uint32(hdr[0:4]))
 		wantCRC := binary.LittleEndian.Uint32(hdr[4:8])
 		if length < 0 || length > 64*1024*1024 {
+			needTruncate = true
 			break
 		}
 		body := make([]byte, length)
 		if _, err := io.ReadFull(f, body); err != nil {
+			needTruncate = true
 			break
 		}
 		if crc32.ChecksumIEEE(body) != wantCRC {
+			needTruncate = true
 			break
 		}
 		var doc segment.Document
 		if json.Unmarshal(body, &doc) != nil {
-			continue
+			needTruncate = true
+			break
 		}
+		lastGoodOffset += int64(8 + length)
 		if doc.ID >= l.nextSeq {
 			l.nextSeq = doc.ID + 1
 		}
 		l.applyAppend(doc)
+	}
+	_ = f.Close()
+	if needTruncate {
+		if err := os.Truncate(walPath, lastGoodOffset); err != nil {
+			return err
+		}
 	}
 	return nil
 }

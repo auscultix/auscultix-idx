@@ -20,6 +20,7 @@ type TableSpec struct {
 	Name    string      `json:"name"`
 	Mode    string      `json:"mode"`   // "mutable" | "append_only"
 	Layout  string      `json:"layout"` // "hybrid" | "row" | "columnar"
+	Sync    string      `json:"sync,omitempty"`
 	Columns []ColumnDef `json:"columns,omitempty"`
 }
 
@@ -108,7 +109,10 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 	switch spec.Mode {
 	case "", "mutable":
 		spec.Mode = "mutable"
-		st, err := store.Open(tblDir, store.Options{Layout: layout})
+		st, err := store.Open(tblDir, store.Options{
+			Layout:     layout,
+			SyncPolicy: fsutil.SyncPolicy(spec.Sync),
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -118,7 +122,10 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 			close:  st.Close,
 		}, nil
 	case "append_only":
-		lg, err := appendlog.Open(tblDir, appendlog.Options{Layout: layout})
+		lg, err := appendlog.Open(tblDir, appendlog.Options{
+			Layout:     layout,
+			SyncPolicy: fsutil.SyncPolicy(spec.Sync),
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -238,6 +245,7 @@ func (c *Catalog) execCreateTable(s *CreateTableStmt) (*Result, error) {
 		Name:    name,
 		Mode:    s.Mode,
 		Layout:  s.Layout,
+		Sync:    s.Sync,
 		Columns: s.Columns,
 	}
 	mt, err := c.openTableDir(spec)

@@ -203,6 +203,7 @@ type CreateTableStmt struct {
 	Columns     []ColumnDef       `json:"columns,omitempty"`
 	Mode        string            `json:"mode"`   // "mutable" | "append_only"
 	Layout      string            `json:"layout"` // "hybrid" | "row" | "columnar"
+	Sync        string            `json:"sync,omitempty"` // "never" | "batch" | "always"
 	Options     map[string]string `json:"options,omitempty"`
 }
 
@@ -431,6 +432,13 @@ func applyTableOption(st *CreateTableStmt, key, val string) error {
 			st.Layout = v
 		default:
 			return fmt.Errorf("unsupported table layout %q (want hybrid, row, or columnar)", val)
+		}
+	case "sync":
+		switch v {
+		case "never", "batch", "always":
+			st.Sync = v
+		default:
+			return fmt.Errorf("unsupported sync policy %q (want never, batch, or always)", val)
 		}
 	case "engine":
 		switch v {

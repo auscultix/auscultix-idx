@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,12 +39,13 @@ const (
 )
 
 type Meta struct {
-	ID              string `json:"id"`
-	Layout          Layout `json:"layout,omitempty"`
-	DocCount        int    `json:"docCount"`
-	TermCount       int    `json:"termCount"`
-	RawBytes        int64  `json:"rawBytes"`
-	CompressedBytes int64  `json:"compressedBytes"`
+	ID              string            `json:"id"`
+	Layout          Layout            `json:"layout,omitempty"`
+	DocCount        int               `json:"docCount"`
+	TermCount       int               `json:"termCount"`
+	RawBytes        int64             `json:"rawBytes"`
+	CompressedBytes int64             `json:"compressedBytes"`
+	Checksums       map[string]uint32 `json:"checksums,omitempty"`
 }
 
 type termEntry struct {
@@ -340,6 +343,10 @@ func WriteWithOptions(dir, id string, docs []Document, inverted map[string][]pos
 	}
 
 	compTotal := int64(blkOffset) + int64(postOff) + int64(len(termsComp)) + docIdxCompLen + int64(len(bloomBytes)) + colBytes
+	checksums, err := computeDirChecksums(tmpDir)
+	if err != nil {
+		return nil, err
+	}
 	meta := Meta{
 		ID:              id,
 		Layout:          layout,
@@ -347,6 +354,7 @@ func WriteWithOptions(dir, id string, docs []Document, inverted map[string][]pos
 		TermCount:       len(terms),
 		RawBytes:        rawTotal,
 		CompressedBytes: compTotal,
+		Checksums:       checksums,
 	}
 	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
 	if err := os.WriteFile(filepath.Join(tmpDir, "meta.json"), metaBytes, 0644); err != nil {
@@ -376,6 +384,15 @@ func Open(dir string) (*Reader, error) {
 
 	if meta.Layout == "" {
 		meta.Layout = LayoutHybrid
+	}
+	for fname, wantCRC := range meta.Checksums {
+		gotCRC, err := fileCRC32(filepath.Join(dir, fname))
+		if err != nil {
+			return nil, fmt.Errorf("verify checksum %s/%s: %w", dir, fname, err)
+		}
+		if gotCRC != wantCRC {
+			return nil, fmt.Errorf("checksum mismatch in %s/%s: got %08x want %08x", dir, fname, gotCRC, wantCRC)
+		}
 	}
 
 	dec, err := zstd.NewReader(nil)
@@ -473,9 +490,20 @@ func Open(dir string) (*Reader, error) {
 	}
 
 	dead := map[uint64]bool{}
-	if tombRaw, err := os.ReadFile(filepath.Join(dir, "tombstones.bin")); err == nil {
-		for p := 0; p+8 <= len(tombRaw); p += 8 {
-			dead[binary.LittleEndian.Uint64(tombRaw[p:p+8])] = true
+	tombPath := filepath.Join(dir, "tombstones.bin")
+	if tombRaw, err := os.ReadFile(tombPath); err == nil {
+		validBytes := 0
+		for p := 0; p+12 <= len(tombRaw); p += 12 {
+			id := binary.LittleEndian.Uint64(tombRaw[p : p+8])
+			wantCRC := binary.LittleEndian.Uint32(tombRaw[p+8 : p+12])
+			if crc32.ChecksumIEEE(tombRaw[p:p+8]) != wantCRC {
+				break
+			}
+			dead[id] = true
+			validBytes = p + 12
+		}
+		if validBytes < len(tombRaw) {
+			_ = os.Truncate(tombPath, int64(validBytes))
 		}
 	}
 
@@ -660,7 +688,7 @@ func (r *Reader) HasDoc(docID uint64) bool {
 	return idx < len(r.Docs) && r.Docs[idx].DocID == docID
 }
 
-// MarkDeleted appends docID to tombstones.bin for lazy purge on Compaction.
+// MarkDeleted appends a CRC32-protected tombstone record to tombstones.bin for lazy purge on Compaction.
 func (r *Reader) MarkDeleted(docID uint64) error {
 	if r.Dead[docID] || !r.HasDoc(docID) {
 		return nil
@@ -671,10 +699,43 @@ func (r *Reader) MarkDeleted(docID uint64) error {
 		return err
 	}
 	defer f.Close()
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], docID)
+	var buf [12]byte
+	binary.LittleEndian.PutUint64(buf[0:8], docID)
+	binary.LittleEndian.PutUint32(buf[8:12], crc32.ChecksumIEEE(buf[0:8]))
 	_, err = f.Write(buf[:])
 	return err
+}
+
+func fileCRC32(path string) (uint32, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	h := crc32.NewIEEE()
+	if _, err := io.Copy(h, f); err != nil {
+		return 0, err
+	}
+	return h.Sum32(), nil
+}
+
+func computeDirChecksums(dir string) (map[string]uint32, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]uint32, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || e.Name() == "meta.json" || e.Name() == "tombstones.bin" {
+			continue
+		}
+		sum, err := fileCRC32(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		out[e.Name()] = sum
+	}
+	return out, nil
 }
 
 // AllLiveDocs decompresses all blocks sequentially (used during Compaction).

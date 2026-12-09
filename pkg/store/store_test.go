@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"auscultix-idx/pkg/fsutil"
 )
 
 func TestUnstructuredStorageInvertedIndexWALAndCompaction(t *testing.T) {
@@ -158,5 +161,71 @@ func TestStoreLockManifestAndCrashCleanup(t *testing.T) {
 	}
 	if got, ok, err := st2.GetByKey("k1"); err != nil || !ok || string(got.Payload) != "hello world" {
 		t.Fatalf("expected k1 after reopen, got ok=%v doc=%+v err=%v", ok, got, err)
+	}
+}
+
+func TestStoreWALTailRecoveryAndSegmentCRC(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir, Options{
+		FlushThresholdDocs: 100,
+		SyncPolicy:         fsutil.SyncAlways,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	if _, err := st.Put("s1", []byte("flushed segment doc"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Put("w1", []byte("wal doc before crash"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate partial/torn WAL write at tail of wal-000002.log
+	wal2 := filepath.Join(dir, "wal-000002.log")
+	infoBefore, err := os.Stat(wal2)
+	if err != nil {
+		t.Fatalf("expected wal-000002.log after WAL rotation: %v", err)
+	}
+	f, err := os.OpenFile(wal2, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.Write([]byte{1, 50, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef, '{', '"'})
+	_ = f.Close()
+
+	st2, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatalf("reopen after torn WAL tail: %v", err)
+	}
+	if got, ok, err := st2.GetByKey("w1"); err != nil || !ok || string(got.Payload) != "wal doc before crash" {
+		st2.Close()
+		t.Fatalf("expected w1 recovered from WAL, got ok=%v doc=%+v err=%v", ok, got, err)
+	}
+	infoAfter, err := os.Stat(wal2)
+	if err != nil || infoAfter.Size() != infoBefore.Size() {
+		st2.Close()
+		t.Fatalf("expected WAL tail truncated back to %d, got %d", infoBefore.Size(), infoAfter.Size())
+	}
+	_ = st2.Close()
+
+	// Corrupt bloom.bin inside seg-000001 and verify Open fails loudly on CRC32 mismatch
+	bloomPath := filepath.Join(dir, "segments", "seg-000001", "bloom.bin")
+	bRaw, err := os.ReadFile(bloomPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bRaw[0] ^= 0xFF
+	if err := os.WriteFile(bloomPath, bRaw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, Options{}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error on corrupted segment, got: %v", err)
 	}
 }

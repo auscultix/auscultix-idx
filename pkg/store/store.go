@@ -29,6 +29,7 @@ const (
 type Manifest struct {
 	Version  int      `json:"version"`
 	SegSeq   int      `json:"segSeq"`
+	WalSeq   int      `json:"walSeq,omitempty"`
 	NextID   uint64   `json:"nextId"`
 	Segments []string `json:"segments"`
 }
@@ -36,6 +37,7 @@ type Manifest struct {
 type Options struct {
 	FlushThresholdDocs int
 	Layout             segment.Layout
+	SyncPolicy         fsutil.SyncPolicy
 }
 
 type Stats struct {
@@ -63,6 +65,7 @@ type Store struct {
 	opts     Options
 	lock     *fsutil.Lock
 	walF     *os.File
+	walSeq   int
 	nextID   uint64
 	memDocs  map[uint64]segment.Document
 	memIndex map[string][]posting.Entry
@@ -92,6 +95,7 @@ func Open(dir string, opts Options) (*Store, error) {
 		dir:      dir,
 		opts:     opts,
 		lock:     lock,
+		walSeq:   1,
 		nextID:   1,
 		memDocs:  map[uint64]segment.Document{},
 		memIndex: map[string][]posting.Entry{},
@@ -117,6 +121,9 @@ func Open(dir string, opts Options) (*Store, error) {
 			return nil, fmt.Errorf("corrupt MANIFEST.json: %w", err)
 		}
 		s.segSeq = m.SegSeq
+		if m.WalSeq > s.walSeq {
+			s.walSeq = m.WalSeq
+		}
 		if m.NextID > s.nextID {
 			s.nextID = m.NextID
 		}
@@ -187,13 +194,37 @@ func Open(dir string, opts Options) (*Store, error) {
 		}
 	}
 
-	// Replay WAL if present
-	walPath := filepath.Join(dir, "wal.log")
-	if err := s.replayWAL(walPath); err != nil {
+	// Replay legacy wal.log and active generational WAL files (>= s.walSeq);
+	// remove older WAL files already committed in MANIFEST.json.
+	if err := s.replayWAL(filepath.Join(dir, "wal.log")); err != nil {
 		cleanupOnErr()
 		return nil, err
 	}
+	if walEntries, err := os.ReadDir(dir); err == nil {
+		var walFiles []string
+		for _, e := range walEntries {
+			if e.IsDir() || !strings.HasPrefix(e.Name(), "wal-") || !strings.HasSuffix(e.Name(), ".log") {
+				continue
+			}
+			var seq int
+			if _, err := fmt.Sscanf(e.Name(), "wal-%d.log", &seq); err == nil {
+				if seq < s.walSeq {
+					_ = os.Remove(filepath.Join(dir, e.Name()))
+					continue
+				}
+				walFiles = append(walFiles, e.Name())
+			}
+		}
+		sort.Strings(walFiles)
+		for _, wfName := range walFiles {
+			if err := s.replayWAL(filepath.Join(dir, wfName)); err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+		}
+	}
 
+	walPath := filepath.Join(dir, fmt.Sprintf("wal-%06d.log", s.walSeq))
 	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		cleanupOnErr()
@@ -211,6 +242,7 @@ func (s *Store) writeManifestLocked() error {
 	m := Manifest{
 		Version:  manifestVersion,
 		SegSeq:   s.segSeq,
+		WalSeq:   s.walSeq,
 		NextID:   s.nextID,
 		Segments: names,
 	}
@@ -373,25 +405,31 @@ func (s *Store) flushLocked() error {
 		return err
 	}
 	s.segments = append(s.segments, r)
+	prevWalSeq := s.walSeq
+	s.walSeq++
 	if err := s.writeManifestLocked(); err != nil {
 		return err
 	}
 
-	// Reset MemTable & truncate WAL
+	// Reset MemTable & rotate WAL generation
 	s.memDocs = map[uint64]segment.Document{}
 	s.memIndex = map[string][]posting.Entry{}
 	s.memDead = map[uint64]bool{}
 	s.memKeys = map[string]uint64{}
 	if s.walF != nil {
+		if s.opts.SyncPolicy == fsutil.SyncBatch || s.opts.SyncPolicy == fsutil.SyncAlways {
+			_ = s.walF.Sync()
+		}
 		_ = s.walF.Close()
 	}
-	walPath := filepath.Join(s.dir, "wal.log")
-	_ = os.Remove(walPath)
-	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	newWalPath := filepath.Join(s.dir, fmt.Sprintf("wal-%06d.log", s.walSeq))
+	wf, err := os.OpenFile(newWalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		return err
 	}
 	s.walF = wf
+	_ = os.Remove(filepath.Join(s.dir, "wal.log"))
+	_ = os.Remove(filepath.Join(s.dir, fmt.Sprintf("wal-%06d.log", prevWalSeq)))
 	return nil
 }
 
@@ -701,8 +739,13 @@ func (s *Store) appendWAL(op byte, doc segment.Document) error {
 	copy(buf[9:], recBytes)
 	crc := crc32.ChecksumIEEE(buf[9:])
 	binary.LittleEndian.PutUint32(buf[5:9], crc)
-	_, err = s.walF.Write(buf)
-	return err
+	if _, err = s.walF.Write(buf); err != nil {
+		return err
+	}
+	if s.opts.SyncPolicy == fsutil.SyncAlways {
+		return s.walF.Sync()
+	}
+	return nil
 }
 
 func (s *Store) replayWAL(walPath string) error {
@@ -713,33 +756,39 @@ func (s *Store) replayWAL(walPath string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
+	var lastGoodOffset int64
+	needTruncate := false
 	var hdr [9]byte
 	for {
 		if _, err := io.ReadFull(f, hdr[:]); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				break
+			if err != io.EOF {
+				needTruncate = true
 			}
-			return err
+			break
 		}
 		op := hdr[0]
 		length := int(binary.LittleEndian.Uint32(hdr[1:5]))
 		wantCRC := binary.LittleEndian.Uint32(hdr[5:9])
 		if length < 0 || length > 64*1024*1024 {
+			needTruncate = true
 			break
 		}
 		body := make([]byte, length)
 		if _, err := io.ReadFull(f, body); err != nil {
+			needTruncate = true
 			break
 		}
 		if crc32.ChecksumIEEE(body) != wantCRC {
+			needTruncate = true
 			break
 		}
 		var doc segment.Document
 		if json.Unmarshal(body, &doc) != nil {
-			continue
+			needTruncate = true
+			break
 		}
+		lastGoodOffset += int64(9 + length)
 		if doc.ID >= s.nextID {
 			s.nextID = doc.ID + 1
 		}
@@ -751,6 +800,12 @@ func (s *Store) replayWAL(walPath string) error {
 				delete(s.memKeys, d.Key)
 			}
 			delete(s.memDocs, doc.ID)
+		}
+	}
+	_ = f.Close()
+	if needTruncate {
+		if err := os.Truncate(walPath, lastGoodOffset); err != nil {
+			return err
 		}
 	}
 	return nil
