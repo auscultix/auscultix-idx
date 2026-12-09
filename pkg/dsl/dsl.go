@@ -1,0 +1,752 @@
+// Package dsl implements a standard SQL-like Query Language executing directly
+// against auscultix-idx's Mutable and Append-Only inverted-index engines.
+package dsl
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"auscultix-idx/pkg/appendlog"
+	"auscultix-idx/pkg/segment"
+	"auscultix-idx/pkg/store"
+)
+
+type Result struct {
+	Command  string           `json:"command"`
+	TookMs   float64          `json:"tookMs"`
+	Affected int              `json:"affected,omitempty"`
+	Count    int              `json:"count,omitempty"`
+	Verified *bool            `json:"verified,omitempty"`
+	Stats    *store.Stats     `json:"stats,omitempty"`
+	Rows     []map[string]any `json:"rows,omitempty"`
+}
+
+// Target abstracts Mutable (*store.Store) and Append-Only (*appendlog.Log) engines.
+type Target interface {
+	IsAppendOnly() bool
+	Put(key string, payload []byte, fields map[string]string) (uint64, error)
+	Get(id uint64) (*segment.Document, bool, error)
+	GetByKey(key string) (*segment.Document, bool, error)
+	Delete(id uint64) error
+	DeleteByKey(key string) error
+	Search(query string, limit int, loadPayload bool) ([]store.SearchHit, error)
+	AllDocs() ([]segment.Document, error)
+	SegmentsSnapshot() ([]*segment.Reader, int)
+	Compact() error
+	Verify() (bool, error)
+	Stats() store.Stats
+}
+
+type MutableTarget struct{ S *store.Store }
+
+func (m MutableTarget) IsAppendOnly() bool { return false }
+func (m MutableTarget) Put(k string, p []byte, f map[string]string) (uint64, error) {
+	return m.S.Put(k, p, f)
+}
+func (m MutableTarget) Get(id uint64) (*segment.Document, bool, error) { return m.S.Get(id) }
+func (m MutableTarget) GetByKey(k string) (*segment.Document, bool, error) {
+	return m.S.GetByKey(k)
+}
+func (m MutableTarget) Delete(id uint64) error     { return m.S.Delete(id) }
+func (m MutableTarget) DeleteByKey(k string) error { return m.S.DeleteByKey(k) }
+func (m MutableTarget) Search(q string, l int, p bool) ([]store.SearchHit, error) {
+	return m.S.Search(q, l, p)
+}
+func (m MutableTarget) AllDocs() ([]segment.Document, error)       { return m.S.AllDocs() }
+func (m MutableTarget) SegmentsSnapshot() ([]*segment.Reader, int) { return m.S.SegmentsSnapshot() }
+func (m MutableTarget) Compact() error                             { return m.S.Compact() }
+func (m MutableTarget) Verify() (bool, error)                { return true, nil }
+func (m MutableTarget) Stats() store.Stats                   { return m.S.Stats() }
+
+type AppendTarget struct{ L *appendlog.Log }
+
+func (a AppendTarget) IsAppendOnly() bool { return true }
+func (a AppendTarget) Put(k string, p []byte, f map[string]string) (uint64, error) {
+	return a.L.Append(k, p, f)
+}
+func (a AppendTarget) Get(id uint64) (*segment.Document, bool, error) { return a.L.Get(id) }
+func (a AppendTarget) GetByKey(k string) (*segment.Document, bool, error) {
+	return nil, false, fmt.Errorf("append-only store does not support key lookup")
+}
+func (a AppendTarget) Delete(id uint64) error {
+	return fmt.Errorf("append-only store is immutable (DELETE not allowed)")
+}
+func (a AppendTarget) DeleteByKey(k string) error {
+	return fmt.Errorf("append-only store is immutable (DELETE not allowed)")
+}
+func (a AppendTarget) Search(q string, l int, p bool) ([]store.SearchHit, error) {
+	return a.L.Search(q, l, p)
+}
+func (a AppendTarget) AllDocs() ([]segment.Document, error)       { return a.L.AllDocs() }
+func (a AppendTarget) SegmentsSnapshot() ([]*segment.Reader, int) { return a.L.SegmentsSnapshot() }
+func (a AppendTarget) Compact() error                             { return a.L.Seal() }
+func (a AppendTarget) Verify() (bool, error)                { return a.L.VerifyIntegrity() }
+func (a AppendTarget) Stats() store.Stats                   { return a.L.Stats() }
+
+// Exec parses and executes a single SQL statement against target.
+func Exec(target Target, sql string) (*Result, error) {
+	results, err := ExecAll(target, sql)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) == 0 {
+		return nil, fmt.Errorf("empty query")
+	}
+	return results[len(results)-1], nil
+}
+
+// ExecAll parses and executes one or more semicolon-separated SQL statements.
+func ExecAll(target Target, sql string) ([]*Result, error) {
+	stmts, err := parseStatements(sql)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Result, 0, len(stmts))
+	for _, st := range stmts {
+		t0 := time.Now()
+		var res *Result
+		var execErr error
+		switch s := st.(type) {
+		case *SelectStmt:
+			res, execErr = execSelect(target, s)
+		case *InsertStmt:
+			res, execErr = execInsert(target, s)
+		case *UpdateStmt:
+			res, execErr = execUpdate(target, s)
+		case *DeleteStmt:
+			res, execErr = execDelete(target, s)
+		case *SimpleStmt:
+			res, execErr = execSimple(target, s)
+		default:
+			return nil, fmt.Errorf("unknown statement type")
+		}
+		if execErr != nil {
+			return nil, execErr
+		}
+		res.TookMs = float64(time.Since(t0).Microseconds()) / 1000.0
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+func execSimple(target Target, s *SimpleStmt) (*Result, error) {
+	switch s.Command {
+	case "CREATE":
+		return &Result{Command: "CREATE"}, nil
+	case "COMPACT", "SEAL":
+		if err := target.Compact(); err != nil {
+			return nil, err
+		}
+		return &Result{Command: s.Command}, nil
+	case "VERIFY":
+		ok, err := target.Verify()
+		if err != nil {
+			return nil, err
+		}
+		return &Result{Command: "VERIFY", Verified: &ok}, nil
+	case "STATS":
+		st := target.Stats()
+		return &Result{Command: "STATS", Stats: &st}, nil
+	default:
+		return nil, fmt.Errorf("unsupported command %q", s.Command)
+	}
+}
+
+func execInsert(target Target, s *InsertStmt) (*Result, error) {
+	cols := s.Cols
+	if len(cols) == 0 {
+		cols = []string{"key", "payload"}
+	}
+	rows := make([]map[string]any, 0, len(s.Rows))
+	for _, vals := range s.Rows {
+		if len(cols) != len(vals) {
+			return nil, fmt.Errorf("column count (%d) != value count (%d)", len(cols), len(vals))
+		}
+		var key string
+		var payload []byte
+		fields := map[string]string{}
+		for i, c := range cols {
+			switch c {
+			case "key":
+				key = vals[i]
+			case "payload":
+				payload = []byte(vals[i])
+			default:
+				fields[c] = vals[i]
+			}
+		}
+		if len(fields) == 0 {
+			fields = nil
+		}
+		id, err := target.Put(key, payload, fields)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, map[string]any{"doc_id": id, "key": key})
+	}
+	return &Result{Command: s.Command, Affected: len(rows), Rows: rows}, nil
+}
+
+func execUpdate(target Target, s *UpdateStmt) (*Result, error) {
+	if target.IsAppendOnly() {
+		return nil, fmt.Errorf("append-only store is immutable (UPDATE not allowed)")
+	}
+	cands, err := fetchCandidates(target, s.Where)
+	if err != nil {
+		return nil, err
+	}
+	affected := 0
+	for _, d := range cands {
+		if s.Where != nil && !evalExpr(d, s.Where) {
+			continue
+		}
+		newPayload := d.Payload
+		newFields := map[string]string{}
+		for k, v := range d.Fields {
+			newFields[k] = v
+		}
+		newKey := d.Key
+		for k, v := range s.Sets {
+			switch k {
+			case "payload":
+				newPayload = []byte(v)
+			case "key":
+				newKey = v
+			default:
+				newFields[k] = v
+			}
+		}
+		if len(newFields) == 0 {
+			newFields = nil
+		}
+		if _, err := target.Put(newKey, newPayload, newFields); err != nil {
+			return nil, err
+		}
+		affected++
+	}
+	return &Result{Command: "UPDATE", Affected: affected}, nil
+}
+
+func execDelete(target Target, s *DeleteStmt) (*Result, error) {
+	if target.IsAppendOnly() {
+		return nil, fmt.Errorf("append-only store is immutable (DELETE not allowed)")
+	}
+	cands, err := fetchCandidates(target, s.Where)
+	if err != nil {
+		return nil, err
+	}
+	affected := 0
+	for _, d := range cands {
+		if s.Where != nil && !evalExpr(d, s.Where) {
+			continue
+		}
+		if err := target.Delete(d.ID); err != nil {
+			return nil, err
+		}
+		affected++
+	}
+	return &Result{Command: "DELETE", Affected: affected}, nil
+}
+
+func execSelect(target Target, s *SelectStmt) (*Result, error) {
+	hasAgg := len(s.GroupBy) > 0
+	for _, it := range s.Items {
+		if it.Func != "" {
+			hasAgg = true
+			break
+		}
+	}
+
+	if hasAgg {
+		if colRows, ok := tryAggregateColumnar(target, s); ok {
+			return &Result{
+				Command: "SELECT",
+				Count:   len(colRows),
+				Rows:    colRows,
+			}, nil
+		}
+	}
+
+	cands, err := fetchCandidates(target, s.Where)
+	if err != nil {
+		return nil, err
+	}
+	matched := make([]segment.Document, 0, len(cands))
+	for _, d := range cands {
+		if s.Where == nil || evalExpr(d, s.Where) {
+			matched = append(matched, d)
+		}
+	}
+
+	var rows []map[string]any
+	if hasAgg {
+		rows = aggregateDocs(matched, s)
+	} else {
+		if len(s.OrderBy) > 0 {
+			sortDocs(matched, s.OrderBy)
+		}
+		if s.Offset > 0 {
+			if s.Offset >= len(matched) {
+				matched = nil
+			} else {
+				matched = matched[s.Offset:]
+			}
+		}
+		if s.Limit > 0 && len(matched) > s.Limit {
+			matched = matched[:s.Limit]
+		}
+		rows = make([]map[string]any, 0, len(matched))
+		seenDistinct := map[string]bool{}
+		for _, d := range matched {
+			row := projectDoc(&d, s.Items)
+			if s.Distinct {
+				b, _ := json.Marshal(row)
+				if seenDistinct[string(b)] {
+					continue
+				}
+				seenDistinct[string(b)] = true
+			}
+			rows = append(rows, row)
+		}
+	}
+
+	return &Result{
+		Command: "SELECT",
+		Count:   len(rows),
+		Rows:    rows,
+	}, nil
+}
+
+func fetchCandidates(target Target, where Expr) ([]segment.Document, error) {
+	if ce, ok := where.(*CompareExpr); ok && ce.Op == "=" {
+		if ce.Col == "key" && !target.IsAppendOnly() {
+			d, found, err := target.GetByKey(ce.Val)
+			if err != nil || !found {
+				return nil, err
+			}
+			return []segment.Document{*d}, nil
+		}
+		if ce.Col == "doc_id" {
+			id, err := strconv.ParseUint(ce.Val, 10, 64)
+			if err == nil {
+				d, found, gerr := target.Get(id)
+				if gerr != nil || !found {
+					return nil, gerr
+				}
+				return []segment.Document{*d}, nil
+			}
+		}
+	}
+
+	if idxQ, ok := extractIndexSeed(where); ok && idxQ != "" {
+		hits, err := target.Search(idxQ, 100000, true)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]segment.Document, 0, len(hits))
+		for _, h := range hits {
+			out = append(out, segment.Document{
+				ID:      h.DocID,
+				Key:     h.Key,
+				Fields:  h.Fields,
+				Payload: h.Payload,
+			})
+		}
+		return out, nil
+	}
+
+	return target.AllDocs()
+}
+
+// extractIndexSeed extracts a sound inverted-index pre-filter query when possible.
+func extractIndexSeed(ex Expr) (string, bool) {
+	switch e := ex.(type) {
+	case *CompareExpr:
+		if e.Col == "key" || e.Col == "doc_id" {
+			return "", false
+		}
+		val := strings.ToLower(strings.TrimSpace(e.Val))
+		switch e.Op {
+		case "=":
+			if strings.ContainsAny(val, " \t") {
+				return "", false
+			}
+			if e.Col == "payload" || e.Col == "text" {
+				return val, true
+			}
+			return e.Col + ":" + val, true
+		case "CONTAINS", "MATCH":
+			if !strings.ContainsAny(val, " \t") {
+				return val, true
+			}
+		}
+	case *BinaryExpr:
+		if e.Op == "AND" {
+			l, okL := extractIndexSeed(e.Left)
+			r, okR := extractIndexSeed(e.Right)
+			if okL && okR {
+				return l + " " + r, true
+			}
+			if okL {
+				return l, true
+			}
+			if okR {
+				return r, true
+			}
+		}
+	}
+	return "", false
+}
+
+func docField(d segment.Document, col string) (string, bool) {
+	switch col {
+	case "doc_id", "id":
+		return strconv.FormatUint(d.ID, 10), true
+	case "key":
+		return d.Key, d.Key != ""
+	case "payload":
+		return string(d.Payload), len(d.Payload) > 0
+	default:
+		if d.Fields != nil {
+			if v, ok := d.Fields[col]; ok {
+				return v, true
+			}
+		}
+		// Fallback to top-level JSON field if payload is JSON
+		if len(d.Payload) > 1 && d.Payload[0] == '{' {
+			var obj map[string]any
+			if json.Unmarshal(d.Payload, &obj) == nil {
+				for k, v := range obj {
+					if strings.EqualFold(k, col) {
+						return fmt.Sprint(v), true
+					}
+				}
+			}
+		}
+		return "", false
+	}
+}
+
+func evalExpr(d segment.Document, ex Expr) bool {
+	switch e := ex.(type) {
+	case *BinaryExpr:
+		if e.Op == "AND" {
+			return evalExpr(d, e.Left) && evalExpr(d, e.Right)
+		}
+		return evalExpr(d, e.Left) || evalExpr(d, e.Right)
+	case *NotExpr:
+		return !evalExpr(d, e.Inner)
+	case *IsNullExpr:
+		_, ok := docField(d, e.Col)
+		if e.Negate {
+			return ok
+		}
+		return !ok
+	case *InExpr:
+		val, ok := docField(d, e.Col)
+		hit := false
+		if ok {
+			for _, candidate := range e.Vals {
+				if strings.EqualFold(val, candidate) {
+					hit = true
+					break
+				}
+			}
+		}
+		if e.Negate {
+			return !hit
+		}
+		return hit
+	case *BetweenExpr:
+		val, ok := docField(d, e.Col)
+		hit := ok && compareValues(val, e.Low) >= 0 && compareValues(val, e.High) <= 0
+		if e.Negate {
+			return !hit
+		}
+		return hit
+	case *CompareExpr:
+		val, ok := docField(d, e.Col)
+		if !ok {
+			return false
+		}
+		switch e.Op {
+		case "=":
+			return strings.EqualFold(val, e.Val)
+		case "!=", "<>":
+			return !strings.EqualFold(val, e.Val)
+		case "<":
+			return compareValues(val, e.Val) < 0
+		case "<=":
+			return compareValues(val, e.Val) <= 0
+		case ">":
+			return compareValues(val, e.Val) > 0
+		case ">=":
+			return compareValues(val, e.Val) >= 0
+		case "LIKE":
+			return matchLike(strings.ToLower(val), strings.ToLower(e.Val))
+		case "CONTAINS", "MATCH":
+			return strings.Contains(strings.ToLower(val), strings.ToLower(e.Val))
+		}
+	}
+	return false
+}
+
+func compareValues(a, b string) int {
+	fa, errA := strconv.ParseFloat(strings.TrimSpace(a), 64)
+	fb, errB := strconv.ParseFloat(strings.TrimSpace(b), 64)
+	if errA == nil && errB == nil {
+		if fa < fb {
+			return -1
+		}
+		if fa > fb {
+			return 1
+		}
+		return 0
+	}
+	al, bl := strings.ToLower(a), strings.ToLower(b)
+	if al < bl {
+		return -1
+	}
+	if al > bl {
+		return 1
+	}
+	return 0
+}
+
+func matchLike(s, pat string) bool {
+	pat = strings.ReplaceAll(pat, "*", "%")
+	// DP wildcard match for % (any seq) and _ (single char)
+	si, pi, starIdx, matchIdx := 0, 0, -1, 0
+	for si < len(s) {
+		if pi < len(pat) && (pat[pi] == '_' || pat[pi] == s[si]) {
+			si++
+			pi++
+		} else if pi < len(pat) && pat[pi] == '%' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pat) && pat[pi] == '%' {
+		pi++
+	}
+	return pi == len(pat)
+}
+
+func sortDocs(docs []segment.Document, order []OrderItem) {
+	sort.Slice(docs, func(i, j int) bool {
+		for _, o := range order {
+			va, _ := docField(docs[i], o.Col)
+			vb, _ := docField(docs[j], o.Col)
+			cmp := compareValues(va, vb)
+			if cmp != 0 {
+				if o.Desc {
+					return cmp > 0
+				}
+				return cmp < 0
+			}
+		}
+		return docs[i].ID < docs[j].ID
+	})
+}
+
+func projectDoc(d *segment.Document, items []SelectItem) map[string]any {
+	if len(items) == 0 || (len(items) == 1 && items[0].Col == "*" && items[0].Func == "") {
+		row := map[string]any{
+			"doc_id":  d.ID,
+			"key":     d.Key,
+			"payload": string(d.Payload),
+		}
+		if len(d.Fields) > 0 {
+			row["fields"] = d.Fields
+		}
+		return row
+	}
+	row := map[string]any{}
+	for _, it := range items {
+		name := it.Alias
+		if name == "" {
+			name = it.Col
+		}
+		v, ok := docField(*d, it.Col)
+		if !ok {
+			row[name] = nil
+		} else if it.Col == "doc_id" || it.Col == "id" {
+			row[name] = d.ID
+		} else {
+			row[name] = v
+		}
+	}
+	return row
+}
+
+func aggregateDocs(docs []segment.Document, s *SelectStmt) []map[string]any {
+	type group struct {
+		keyVals map[string]string
+		docs    []segment.Document
+	}
+	groups := map[string]*group{}
+	var orderKeys []string
+
+	for _, d := range docs {
+		var kb strings.Builder
+		kv := map[string]string{}
+		for _, gcol := range s.GroupBy {
+			v, _ := docField(d, gcol)
+			kv[gcol] = v
+			kb.WriteString(v)
+			kb.WriteByte(0)
+		}
+		gk := kb.String()
+		g, ok := groups[gk]
+		if !ok {
+			g = &group{keyVals: kv}
+			groups[gk] = g
+			orderKeys = append(orderKeys, gk)
+		}
+		g.docs = append(g.docs, d)
+	}
+	if len(s.GroupBy) == 0 && len(groups) == 0 {
+		groups[""] = &group{keyVals: map[string]string{}}
+		orderKeys = []string{""}
+	}
+
+	var rows []map[string]any
+	for _, gk := range orderKeys {
+		g := groups[gk]
+		row := map[string]any{}
+		for _, it := range s.Items {
+			outKey := it.Alias
+			if outKey == "" {
+				if it.Func != "" {
+					outKey = strings.ToLower(it.Func) + "(" + it.Col + ")"
+				} else {
+					outKey = it.Col
+				}
+			}
+			if it.Func == "" {
+				row[outKey] = g.keyVals[it.Col]
+				continue
+			}
+			row[outKey] = computeAgg(it.Func, it.Col, g.docs)
+		}
+		if s.Having != nil && !evalGroupHaving(row, s.Having) {
+			continue
+		}
+		rows = append(rows, row)
+	}
+
+	if len(s.OrderBy) > 0 {
+		sort.Slice(rows, func(i, j int) bool {
+			for _, o := range s.OrderBy {
+				va := fmt.Sprint(rows[i][o.Col])
+				vb := fmt.Sprint(rows[j][o.Col])
+				cmp := compareValues(va, vb)
+				if cmp != 0 {
+					if o.Desc {
+						return cmp > 0
+					}
+					return cmp < 0
+				}
+			}
+			return false
+		})
+	}
+	if s.Limit > 0 && len(rows) > s.Limit {
+		rows = rows[:s.Limit]
+	}
+	return rows
+}
+
+func computeAgg(fn, col string, docs []segment.Document) any {
+	switch fn {
+	case "COUNT":
+		if col == "*" {
+			return len(docs)
+		}
+		cnt := 0
+		for _, d := range docs {
+			if _, ok := docField(d, col); ok {
+				cnt++
+			}
+		}
+		return cnt
+	case "SUM", "AVG":
+		sum := 0.0
+		cnt := 0
+		for _, d := range docs {
+			if v, ok := docField(d, col); ok {
+				if f, err := strconv.ParseFloat(v, 64); err == nil {
+					sum += f
+					cnt++
+				}
+			}
+		}
+		if fn == "SUM" {
+			return sum
+		}
+		if cnt == 0 {
+			return 0.0
+		}
+		return math.Round((sum/float64(cnt))*1000) / 1000
+	case "MIN", "MAX":
+		best := ""
+		has := false
+		for _, d := range docs {
+			v, ok := docField(d, col)
+			if !ok {
+				continue
+			}
+			if !has {
+				best = v
+				has = true
+				continue
+			}
+			cmp := compareValues(v, best)
+			if (fn == "MIN" && cmp < 0) || (fn == "MAX" && cmp > 0) {
+				best = v
+			}
+		}
+		if !has {
+			return nil
+		}
+		return best
+	}
+	return nil
+}
+
+func evalGroupHaving(row map[string]any, ex Expr) bool {
+	if ce, ok := ex.(*CompareExpr); ok {
+		raw, exists := row[ce.Col]
+		if !exists {
+			return false
+		}
+		cmp := compareValues(fmt.Sprint(raw), ce.Val)
+		switch ce.Op {
+		case "=":
+			return cmp == 0
+		case "!=", "<>":
+			return cmp != 0
+		case ">":
+			return cmp > 0
+		case ">=":
+			return cmp >= 0
+		case "<":
+			return cmp < 0
+		case "<=":
+			return cmp <= 0
+		}
+	}
+	return true
+}

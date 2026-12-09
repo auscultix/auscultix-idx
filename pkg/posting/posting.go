@@ -1,0 +1,178 @@
+// Package posting implements block-skipping, delta-uvarint compressed posting lists
+// for high-compression inverted indexes and fast AND/OR/NOT set operations.
+package posting
+
+import (
+	"encoding/binary"
+	"sort"
+)
+
+const BlockSize = 128
+
+type Entry struct {
+	DocID uint64
+	Freq  uint32
+}
+
+// Encode compresses a sorted slice of Entries into 128-entry skip blocks
+// using delta-uvarint encoding for DocIDs and uvarint for frequencies.
+func Encode(entries []Entry) []byte {
+	if len(entries) == 0 {
+		return nil
+	}
+	var out []byte
+	var tmp [binary.MaxVarintLen64]byte
+
+	n := binary.PutUvarint(tmp[:], uint64(len(entries)))
+	out = append(out, tmp[:n]...)
+
+	for i := 0; i < len(entries); i += BlockSize {
+		end := i + BlockSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		block := entries[i:end]
+		maxDoc := block[len(block)-1].DocID
+
+		var body []byte
+		prev := uint64(0)
+		for _, e := range block {
+			delta := e.DocID - prev
+			prev = e.DocID
+			n1 := binary.PutUvarint(tmp[:], delta)
+			body = append(body, tmp[:n1]...)
+			n2 := binary.PutUvarint(tmp[:], uint64(e.Freq))
+			body = append(body, tmp[:n2]...)
+		}
+
+		// Block header: [maxDocID (8B LE)] [count (2B LE)] [bodyLen (uvarint)] [body...]
+		var hdr [10]byte
+		binary.LittleEndian.PutUint64(hdr[0:8], maxDoc)
+		binary.LittleEndian.PutUint16(hdr[8:10], uint16(len(block)))
+		out = append(out, hdr[:]...)
+		n3 := binary.PutUvarint(tmp[:], uint64(len(body)))
+		out = append(out, tmp[:n3]...)
+		out = append(out, body...)
+	}
+	return out
+}
+
+// Decode decompresses an encoded posting list back into sorted Entries.
+func Decode(data []byte) []Entry {
+	if len(data) == 0 {
+		return nil
+	}
+	total, pos := binary.Uvarint(data)
+	if pos <= 0 || total == 0 {
+		return nil
+	}
+	out := make([]Entry, 0, total)
+	for pos < len(data) {
+		if pos+10 > len(data) {
+			break
+		}
+		cnt := int(binary.LittleEndian.Uint16(data[pos+8 : pos+10]))
+		pos += 10
+		bodyLen, n := binary.Uvarint(data[pos:])
+		if n <= 0 {
+			break
+		}
+		pos += n
+		end := pos + int(bodyLen)
+		if end > len(data) {
+			break
+		}
+		prev := uint64(0)
+		p := pos
+		for j := 0; j < cnt && p < end; j++ {
+			delta, n1 := binary.Uvarint(data[p:])
+			if n1 <= 0 {
+				break
+			}
+			p += n1
+			freq, n2 := binary.Uvarint(data[p:])
+			if n2 <= 0 {
+				break
+			}
+			p += n2
+			prev += delta
+			out = append(out, Entry{DocID: prev, Freq: uint32(freq)})
+		}
+		pos = end
+	}
+	return out
+}
+
+// Intersect returns entries present in both sorted slices a and b (AND), summing frequencies.
+func Intersect(a, b []Entry) []Entry {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	// Put smaller slice first for galloping
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	out := make([]Entry, 0, len(a)/2+1)
+	j := 0
+	for _, ea := range a {
+		if j >= len(b) {
+			break
+		}
+		if b[j].DocID < ea.DocID {
+			// Galloping / binary search jump when b is much larger
+			idx := sort.Search(len(b)-j, func(k int) bool {
+				return b[j+k].DocID >= ea.DocID
+			})
+			j += idx
+		}
+		if j < len(b) && b[j].DocID == ea.DocID {
+			out = append(out, Entry{DocID: ea.DocID, Freq: ea.Freq + b[j].Freq})
+			j++
+		}
+	}
+	return out
+}
+
+// Union returns entries present in either sorted slice a or b (OR).
+func Union(a, b []Entry) []Entry {
+	out := make([]Entry, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i].DocID < b[j].DocID {
+			out = append(out, a[i])
+			i++
+		} else if b[j].DocID < a[i].DocID {
+			out = append(out, b[j])
+			j++
+		} else {
+			out = append(out, Entry{DocID: a[i].DocID, Freq: a[i].Freq + b[j].Freq})
+			i++
+			j++
+		}
+	}
+	out = append(out, a[i:]...)
+	out = append(out, b[j:]...)
+	return out
+}
+
+// Difference returns entries in a whose DocID is not in b (AND NOT).
+func Difference(a, b []Entry) []Entry {
+	if len(b) == 0 {
+		return a
+	}
+	out := make([]Entry, 0, len(a))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i].DocID < b[j].DocID {
+			out = append(out, a[i])
+			i++
+		} else if b[j].DocID < a[i].DocID {
+			j++
+		} else {
+			i++
+			j++
+		}
+	}
+	out = append(out, a[i:]...)
+	return out
+}

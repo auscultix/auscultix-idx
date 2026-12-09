@@ -1,0 +1,639 @@
+// Package store implements the high-speed LSM/inverted-index storage engine
+// with CRC32-protected WAL, in-memory MemTable, immutable Zstd segments,
+// background/manual Compaction, and boolean/prefix/field-scoped search.
+package store
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	"auscultix-idx/pkg/posting"
+	"auscultix-idx/pkg/segment"
+	"auscultix-idx/pkg/tokenizer"
+)
+
+const defaultFlushDocs = 10000
+
+type Options struct {
+	FlushThresholdDocs int
+}
+
+type Stats struct {
+	NextDocID       uint64  `json:"nextDocId"`
+	MemDocs         int     `json:"memDocs"`
+	SegmentCount    int     `json:"segmentCount"`
+	TotalDocs       int     `json:"totalDocs"`
+	TotalTerms      int     `json:"totalTerms"`
+	RawBytes        int64   `json:"rawBytes"`
+	CompressedBytes int64   `json:"compressedBytes"`
+	CompressionRate float64 `json:"compressionRatio"` // RawBytes / CompressedBytes
+}
+
+type SearchHit struct {
+	DocID   uint64            `json:"docId"`
+	Score   uint32            `json:"score"`
+	Key     string            `json:"key,omitempty"`
+	Fields  map[string]string `json:"fields,omitempty"`
+	Payload []byte            `json:"payload,omitempty"`
+}
+
+type Store struct {
+	mu       sync.RWMutex
+	dir      string
+	opts     Options
+	walF     *os.File
+	nextID   uint64
+	memDocs  map[uint64]segment.Document
+	memIndex map[string][]posting.Entry
+	memDead  map[uint64]bool
+	memKeys  map[string]uint64
+	segments []*segment.Reader
+	segSeq   int
+}
+
+func Open(dir string, opts Options) (*Store, error) {
+	if opts.FlushThresholdDocs <= 0 {
+		opts.FlushThresholdDocs = defaultFlushDocs
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "segments"), 0755); err != nil {
+		return nil, err
+	}
+
+	s := &Store{
+		dir:      dir,
+		opts:     opts,
+		nextID:   1,
+		memDocs:  map[uint64]segment.Document{},
+		memIndex: map[string][]posting.Entry{},
+		memDead:  map[uint64]bool{},
+		memKeys:  map[string]uint64{},
+	}
+
+	// Load existing immutable segments
+	entries, err := os.ReadDir(filepath.Join(dir, "segments"))
+	if err == nil {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "seg-") {
+				continue
+			}
+			r, err := segment.Open(filepath.Join(dir, "segments", e.Name()))
+			if err != nil {
+				continue
+			}
+			s.segments = append(s.segments, r)
+			var seq int
+			_, _ = fmt.Sscanf(e.Name(), "seg-%d", &seq)
+			if seq > s.segSeq {
+				s.segSeq = seq
+			}
+			for _, d := range r.Docs {
+				if d.DocID >= s.nextID {
+					s.nextID = d.DocID + 1
+				}
+			}
+		}
+	}
+
+	// Replay WAL if present
+	walPath := filepath.Join(dir, "wal.log")
+	if err := s.replayWAL(walPath); err != nil {
+		return nil, err
+	}
+
+	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, err
+	}
+	s.walF = wf
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.walF != nil {
+		_ = s.walF.Close()
+		s.walF = nil
+	}
+	for _, r := range s.segments {
+		r.Close()
+	}
+	s.segments = nil
+	return nil
+}
+
+// Put stores or updates an unstructured payload (text, JSON, or binary) with optional metadata fields.
+// If key is non-empty and already exists, the previous version is tombstoned (upsert semantics).
+func (s *Store) Put(key string, payload []byte, fields map[string]string) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if key != "" {
+		if oldID, ok := s.findDocIDByKeyLocked(key); ok {
+			_ = s.deleteLocked(oldID, key)
+		}
+	}
+
+	docID := s.nextID
+	s.nextID++
+	doc := segment.Document{
+		ID:      docID,
+		Key:     key,
+		Fields:  fields,
+		Payload: append([]byte(nil), payload...),
+	}
+	if err := s.appendWAL(1, doc); err != nil {
+		return 0, err
+	}
+	s.applyPut(doc)
+
+	if len(s.memDocs) >= s.opts.FlushThresholdDocs {
+		if err := s.flushLocked(); err != nil {
+			return docID, err
+		}
+	}
+	return docID, nil
+}
+
+// GetByKey retrieves the latest live document for key in O(log N).
+func (s *Store) GetByKey(key string) (*segment.Document, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	id, ok := s.findDocIDByKeyLocked(key)
+	if !ok {
+		return nil, false, nil
+	}
+	return s.getLocked(id)
+}
+
+// DeleteByKey marks the latest document matching key as deleted.
+func (s *Store) DeleteByKey(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	id, ok := s.findDocIDByKeyLocked(key)
+	if !ok {
+		return nil
+	}
+	return s.deleteLocked(id, key)
+}
+
+func (s *Store) findDocIDByKeyLocked(key string) (uint64, bool) {
+	if key == "" {
+		return 0, false
+	}
+	if id, ok := s.memKeys[key]; ok && !s.memDead[id] {
+		return id, true
+	}
+	for i := len(s.segments) - 1; i >= 0; i-- {
+		if id, ok, err := s.segments[i].FindDocIDByKey(key); err == nil && ok {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+// Delete marks docID as deleted (tombstone in MemTable & owning segment).
+func (s *Store) Delete(docID uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deleteLocked(docID, "")
+}
+
+func (s *Store) deleteLocked(docID uint64, key string) error {
+	if err := s.appendWAL(2, segment.Document{ID: docID, Key: key}); err != nil {
+		return err
+	}
+	s.memDead[docID] = true
+	if d, ok := s.memDocs[docID]; ok {
+		if d.Key != "" {
+			delete(s.memKeys, d.Key)
+		}
+		delete(s.memDocs, docID)
+	}
+	if key != "" {
+		delete(s.memKeys, key)
+	}
+	for _, seg := range s.segments {
+		_ = seg.MarkDeleted(docID)
+	}
+	return nil
+}
+
+// Flush persists the current MemTable into an immutable Zstd-compressed segment and resets WAL.
+func (s *Store) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushLocked()
+}
+
+func (s *Store) flushLocked() error {
+	if len(s.memDocs) == 0 {
+		return nil
+	}
+	s.segSeq++
+	segID := fmt.Sprintf("seg-%06d", s.segSeq)
+	segDir := filepath.Join(s.dir, "segments", segID)
+
+	docs := make([]segment.Document, 0, len(s.memDocs))
+	for _, d := range s.memDocs {
+		if !s.memDead[d.ID] {
+			docs = append(docs, d)
+		}
+	}
+	if len(docs) == 0 {
+		s.memDocs = map[uint64]segment.Document{}
+		s.memIndex = map[string][]posting.Entry{}
+		return nil
+	}
+
+	if _, err := segment.Write(segDir, segID, docs, s.memIndex); err != nil {
+		return err
+	}
+	r, err := segment.Open(segDir)
+	if err != nil {
+		return err
+	}
+	s.segments = append(s.segments, r)
+
+	// Reset MemTable & truncate WAL
+	s.memDocs = map[uint64]segment.Document{}
+	s.memIndex = map[string][]posting.Entry{}
+	s.memDead = map[uint64]bool{}
+	s.memKeys = map[string]uint64{}
+	if s.walF != nil {
+		_ = s.walF.Close()
+	}
+	walPath := filepath.Join(s.dir, "wal.log")
+	_ = os.Remove(walPath)
+	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	s.walF = wf
+	return nil
+}
+
+// Compact flushes MemTable and merges all immutable segments into one compacted segment,
+// purging deleted tombstones and maximizing Zstd compression across the entire dataset.
+func (s *Store) Compact() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.flushLocked(); err != nil {
+		return err
+	}
+	if len(s.segments) == 0 {
+		return nil
+	}
+	if len(s.segments) == 1 && len(s.segments[0].Dead) == 0 {
+		return nil
+	}
+
+	var allDocs []segment.Document
+	for _, r := range s.segments {
+		live, err := r.AllLiveDocs()
+		if err != nil {
+			return err
+		}
+		allDocs = append(allDocs, live...)
+	}
+
+	inverted := map[string][]posting.Entry{}
+	for _, d := range allDocs {
+		for tok, freq := range tokenizer.Tokenize(d.Payload, d.Fields) {
+			inverted[tok] = append(inverted[tok], posting.Entry{DocID: d.ID, Freq: freq})
+		}
+	}
+
+	s.segSeq++
+	newID := fmt.Sprintf("seg-%06d", s.segSeq)
+	newDir := filepath.Join(s.dir, "segments", newID)
+	if _, err := segment.Write(newDir, newID, allDocs, inverted); err != nil {
+		return err
+	}
+	newReader, err := segment.Open(newDir)
+	if err != nil {
+		return err
+	}
+
+	oldSegs := s.segments
+	s.segments = []*segment.Reader{newReader}
+	for _, old := range oldSegs {
+		oldDir := old.Dir
+		old.Close()
+		_ = os.RemoveAll(oldDir)
+	}
+	return nil
+}
+
+// Get retrieves a document by DocID in O(log N) by decompressing only its single Zstd block.
+func (s *Store) Get(docID uint64) (*segment.Document, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.memDead[docID] {
+		return nil, false, nil
+	}
+	if d, ok := s.memDocs[docID]; ok {
+		cp := d
+		return &cp, true, nil
+	}
+	for i := len(s.segments) - 1; i >= 0; i-- {
+		d, found, err := s.segments[i].GetDoc(docID)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			return d, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// Search executes boolean/prefix/field-scoped inverted-index queries (e.g. "severity:critical log4j -test*").
+// Terms separated by spaces are ANDed; "OR" unions clauses; "-" prefix excludes; "*" suffix runs prefix match.
+func (s *Store) Search(query string, limit int, loadPayload bool) ([]SearchHit, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if limit <= 0 {
+		limit = 50
+	}
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+
+	var result []posting.Entry
+	hasBase := false
+	nextOr := false
+
+	for _, rawTok := range tokens {
+		if rawTok == "or" {
+			nextOr = true
+			continue
+		}
+		if rawTok == "and" {
+			continue
+		}
+		negate := false
+		tok := rawTok
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			negate = true
+			tok = tok[1:]
+		}
+		isPrefix := false
+		if strings.HasSuffix(tok, "*") && len(tok) > 1 {
+			isPrefix = true
+			tok = tok[:len(tok)-1]
+		}
+
+		entries, err := s.lookupAcrossAll(tok, isPrefix)
+		if err != nil {
+			return nil, err
+		}
+		if negate {
+			if hasBase {
+				result = posting.Difference(result, entries)
+			}
+			continue
+		}
+		if !hasBase {
+			result = entries
+			hasBase = true
+		} else if nextOr {
+			result = posting.Union(result, entries)
+			nextOr = false
+		} else {
+			result = posting.Intersect(result, entries)
+		}
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Freq != result[j].Freq {
+			return result[i].Freq > result[j].Freq
+		}
+		return result[i].DocID < result[j].DocID
+	})
+
+	if len(result) > limit {
+		result = result[:limit]
+	}
+
+	hits := make([]SearchHit, 0, len(result))
+	for _, e := range result {
+		hit := SearchHit{DocID: e.DocID, Score: e.Freq}
+		if loadPayload {
+			if d, ok, _ := s.getLocked(e.DocID); ok {
+				hit.Key = d.Key
+				hit.Fields = d.Fields
+				hit.Payload = d.Payload
+			}
+		}
+		hits = append(hits, hit)
+	}
+	return hits, nil
+}
+
+// AllDocs returns all live documents across MemTable and immutable segments.
+func (s *Store) AllDocs() ([]segment.Document, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var out []segment.Document
+	for _, r := range s.segments {
+		live, err := r.AllLiveDocs()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, live...)
+	}
+	for _, d := range s.memDocs {
+		if !s.memDead[d.ID] {
+			out = append(out, d)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (s *Store) SegmentsSnapshot() ([]*segment.Reader, int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := append([]*segment.Reader(nil), s.segments...)
+	return cp, len(s.memDocs)
+}
+
+func (s *Store) getLocked(docID uint64) (*segment.Document, bool, error) {
+	if s.memDead[docID] {
+		return nil, false, nil
+	}
+	if d, ok := s.memDocs[docID]; ok {
+		return &d, true, nil
+	}
+	for i := len(s.segments) - 1; i >= 0; i-- {
+		if d, ok, err := s.segments[i].GetDoc(docID); err == nil && ok {
+			return d, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func (s *Store) lookupAcrossAll(term string, isPrefix bool) ([]posting.Entry, error) {
+	var acc []posting.Entry
+	if isPrefix {
+		for k, list := range s.memIndex {
+			if strings.HasPrefix(k, term) {
+				acc = posting.Union(acc, s.filterLiveMem(list))
+			}
+		}
+		for _, seg := range s.segments {
+			entries, err := seg.LookupPrefix(term)
+			if err != nil {
+				return nil, err
+			}
+			acc = posting.Union(acc, entries)
+		}
+		return acc, nil
+	}
+
+	if list, ok := s.memIndex[term]; ok {
+		acc = posting.Union(acc, s.filterLiveMem(list))
+	}
+	for _, seg := range s.segments {
+		entries, err := seg.LookupTerm(term)
+		if err != nil {
+			return nil, err
+		}
+		acc = posting.Union(acc, entries)
+	}
+	return acc, nil
+}
+
+func (s *Store) filterLiveMem(list []posting.Entry) []posting.Entry {
+	if len(s.memDead) == 0 {
+		return list
+	}
+	out := make([]posting.Entry, 0, len(list))
+	for _, e := range list {
+		if !s.memDead[e.DocID] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (s *Store) Stats() Stats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	st := Stats{
+		NextDocID:    s.nextID,
+		MemDocs:      len(s.memDocs),
+		SegmentCount: len(s.segments),
+	}
+	for _, d := range s.memDocs {
+		st.TotalDocs++
+		st.RawBytes += int64(len(d.Payload))
+	}
+	for _, seg := range s.segments {
+		st.TotalDocs += seg.Meta.DocCount - len(seg.Dead)
+		st.TotalTerms += seg.Meta.TermCount
+		st.RawBytes += seg.Meta.RawBytes
+		st.CompressedBytes += seg.Meta.CompressedBytes
+	}
+	if st.CompressedBytes > 0 {
+		st.CompressionRate = float64(st.RawBytes) / float64(st.CompressedBytes)
+	}
+	return st
+}
+
+func (s *Store) applyPut(doc segment.Document) {
+	s.memDocs[doc.ID] = doc
+	if doc.Key != "" {
+		s.memKeys[doc.Key] = doc.ID
+	}
+	for tok, freq := range tokenizer.Tokenize(doc.Payload, doc.Fields) {
+		s.memIndex[tok] = append(s.memIndex[tok], posting.Entry{DocID: doc.ID, Freq: freq})
+	}
+}
+
+func (s *Store) appendWAL(op byte, doc segment.Document) error {
+	if s.walF == nil {
+		return nil
+	}
+	recBytes, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 9+len(recBytes))
+	buf[0] = op
+	binary.LittleEndian.PutUint32(buf[1:5], uint32(len(recBytes)))
+	copy(buf[9:], recBytes)
+	crc := crc32.ChecksumIEEE(buf[9:])
+	binary.LittleEndian.PutUint32(buf[5:9], crc)
+	_, err = s.walF.Write(buf)
+	return err
+}
+
+func (s *Store) replayWAL(walPath string) error {
+	f, err := os.Open(walPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	var hdr [9]byte
+	for {
+		if _, err := io.ReadFull(f, hdr[:]); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				break
+			}
+			return err
+		}
+		op := hdr[0]
+		length := int(binary.LittleEndian.Uint32(hdr[1:5]))
+		wantCRC := binary.LittleEndian.Uint32(hdr[5:9])
+		if length < 0 || length > 64*1024*1024 {
+			break
+		}
+		body := make([]byte, length)
+		if _, err := io.ReadFull(f, body); err != nil {
+			break
+		}
+		if crc32.ChecksumIEEE(body) != wantCRC {
+			break
+		}
+		var doc segment.Document
+		if json.Unmarshal(body, &doc) != nil {
+			continue
+		}
+		if doc.ID >= s.nextID {
+			s.nextID = doc.ID + 1
+		}
+		if op == 1 {
+			s.applyPut(doc)
+		} else if op == 2 {
+			s.memDead[doc.ID] = true
+			if d, ok := s.memDocs[doc.ID]; ok && d.Key != "" {
+				delete(s.memKeys, d.Key)
+			}
+			delete(s.memDocs, doc.ID)
+		}
+	}
+	return nil
+}

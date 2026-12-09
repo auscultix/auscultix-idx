@@ -1,0 +1,358 @@
+package dsl
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+
+	"auscultix-idx/pkg/columnar"
+)
+
+func collectExprCols(ex Expr, out map[string]bool) bool {
+	if ex == nil {
+		return true
+	}
+	switch e := ex.(type) {
+	case *BinaryExpr:
+		return collectExprCols(e.Left, out) && collectExprCols(e.Right, out)
+	case *NotExpr:
+		return collectExprCols(e.Inner, out)
+	case *CompareExpr:
+		if e.Col == "payload" || e.Col == "key" || e.Col == "doc_id" || e.Col == "id" {
+			return false
+		}
+		out[e.Col] = true
+		return true
+	case *InExpr:
+		if e.Col == "payload" || e.Col == "key" || e.Col == "doc_id" || e.Col == "id" {
+			return false
+		}
+		out[e.Col] = true
+		return true
+	case *BetweenExpr:
+		if e.Col == "payload" || e.Col == "key" || e.Col == "doc_id" || e.Col == "id" {
+			return false
+		}
+		out[e.Col] = true
+		return true
+	case *IsNullExpr:
+		if e.Col == "payload" || e.Col == "key" || e.Col == "doc_id" || e.Col == "id" {
+			return false
+		}
+		out[e.Col] = true
+		return true
+	}
+	return false
+}
+
+func zoneCanSkip(cols *columnar.Reader, ex Expr) bool {
+	if cols == nil || ex == nil {
+		return false
+	}
+	switch e := ex.(type) {
+	case *BinaryExpr:
+		if e.Op == "AND" {
+			return zoneCanSkip(cols, e.Left) || zoneCanSkip(cols, e.Right)
+		}
+		if e.Op == "OR" {
+			return zoneCanSkip(cols, e.Left) && zoneCanSkip(cols, e.Right)
+		}
+	case *BetweenExpr:
+		if e.Negate {
+			return false
+		}
+		z, ok := cols.Zone(e.Col)
+		if !ok || !z.IsNumeric {
+			return false
+		}
+		lo, errL := strconv.ParseFloat(e.Low, 64)
+		hi, errH := strconv.ParseFloat(e.High, 64)
+		if errL == nil && errH == nil {
+			return z.Max < lo || z.Min > hi
+		}
+	case *CompareExpr:
+		z, ok := cols.Zone(e.Col)
+		if !ok || !z.IsNumeric {
+			return false
+		}
+		v, err := strconv.ParseFloat(e.Val, 64)
+		if err != nil {
+			return false
+		}
+		switch e.Op {
+		case ">":
+			return z.Max <= v
+		case ">=":
+			return z.Max < v
+		case "<":
+			return z.Min >= v
+		case "<=":
+			return z.Min > v
+		case "=":
+			return v < z.Min || v > z.Max
+		}
+	}
+	return false
+}
+
+type aggAccum struct {
+	keyVals map[string]string
+	count   int
+	nonNull map[string]int
+	sum     map[string]float64
+	numCnt  map[string]int
+	minVal  map[string]string
+	maxVal  map[string]string
+}
+
+func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool) {
+	segs, memCount := target.SegmentsSnapshot()
+	if memCount > 0 || len(segs) == 0 {
+		return nil, false
+	}
+
+	neededCols := map[string]bool{}
+	if !collectExprCols(s.Where, neededCols) {
+		return nil, false
+	}
+	for _, g := range s.GroupBy {
+		if g == "payload" || g == "key" || g == "doc_id" || g == "id" {
+			return nil, false
+		}
+		neededCols[g] = true
+	}
+	for _, it := range s.Items {
+		if it.Col != "*" {
+			if it.Col == "payload" || it.Col == "key" || it.Col == "doc_id" || it.Col == "id" {
+				return nil, false
+			}
+			neededCols[it.Col] = true
+		}
+	}
+
+	for _, seg := range segs {
+		if seg.Cols == nil {
+			return nil, false
+		}
+		for c := range neededCols {
+			if !seg.Cols.HasColumn(c) {
+				return nil, false
+			}
+		}
+	}
+
+	groups := map[string]*aggAccum{}
+	var orderKeys []string
+	if len(s.GroupBy) == 0 {
+		groups[""] = &aggAccum{
+			keyVals: map[string]string{},
+			nonNull: map[string]int{},
+			sum:     map[string]float64{},
+			numCnt:  map[string]int{},
+			minVal:  map[string]string{},
+			maxVal:  map[string]string{},
+		}
+		orderKeys = []string{""}
+	}
+
+	for _, seg := range segs {
+		if zoneCanSkip(seg.Cols, s.Where) {
+			continue
+		}
+		colData := make(map[string]*columnar.ColumnData, len(neededCols))
+		for c := range neededCols {
+			cd, err := seg.Cols.ReadColumn(c)
+			if err != nil || cd == nil {
+				return nil, false
+			}
+			colData[c] = cd
+		}
+
+		nRows := len(seg.Docs)
+		for rIdx := 0; rIdx < nRows; rIdx++ {
+			if len(seg.Dead) > 0 && seg.Dead[seg.Docs[rIdx].DocID] {
+				continue
+			}
+			if s.Where != nil && !evalColExpr(colData, rIdx, s.Where) {
+				continue
+			}
+
+			var gkBuilder strings.Builder
+			kv := map[string]string{}
+			for _, gcol := range s.GroupBy {
+				v, _ := colData[gcol].ValueAt(rIdx)
+				kv[gcol] = v
+				gkBuilder.WriteString(v)
+				gkBuilder.WriteByte(0)
+			}
+			gk := gkBuilder.String()
+			acc, ok := groups[gk]
+			if !ok {
+				acc = &aggAccum{
+					keyVals: kv,
+					nonNull: map[string]int{},
+					sum:     map[string]float64{},
+					numCnt:  map[string]int{},
+					minVal:  map[string]string{},
+					maxVal:  map[string]string{},
+				}
+				groups[gk] = acc
+				orderKeys = append(orderKeys, gk)
+			}
+			acc.count++
+			for _, it := range s.Items {
+				if it.Func == "" || it.Col == "*" {
+					continue
+				}
+				v, has := colData[it.Col].ValueAt(rIdx)
+				if !has {
+					continue
+				}
+				acc.nonNull[it.Col]++
+				if it.Func == "SUM" || it.Func == "AVG" {
+					if f, err := strconv.ParseFloat(v, 64); err == nil {
+						acc.sum[it.Col] += f
+						acc.numCnt[it.Col]++
+					}
+				}
+				if it.Func == "MIN" {
+					if cur, exists := acc.minVal[it.Col]; !exists || compareValues(v, cur) < 0 {
+						acc.minVal[it.Col] = v
+					}
+				}
+				if it.Func == "MAX" {
+					if cur, exists := acc.maxVal[it.Col]; !exists || compareValues(v, cur) > 0 {
+						acc.maxVal[it.Col] = v
+					}
+				}
+			}
+		}
+	}
+
+	var rows []map[string]any
+	for _, gk := range orderKeys {
+		acc := groups[gk]
+		row := map[string]any{}
+		for _, it := range s.Items {
+			outKey := it.Alias
+			if outKey == "" {
+				if it.Func != "" {
+					outKey = strings.ToLower(it.Func) + "(" + it.Col + ")"
+				} else {
+					outKey = it.Col
+				}
+			}
+			switch it.Func {
+			case "":
+				row[outKey] = acc.keyVals[it.Col]
+			case "COUNT":
+				if it.Col == "*" {
+					row[outKey] = acc.count
+				} else {
+					row[outKey] = acc.nonNull[it.Col]
+				}
+			case "SUM":
+				row[outKey] = acc.sum[it.Col]
+			case "AVG":
+				if acc.numCnt[it.Col] == 0 {
+					row[outKey] = 0.0
+				} else {
+					row[outKey] = math.Round((acc.sum[it.Col]/float64(acc.numCnt[it.Col]))*1000) / 1000
+				}
+			case "MIN":
+				row[outKey] = acc.minVal[it.Col]
+			case "MAX":
+				row[outKey] = acc.maxVal[it.Col]
+			}
+		}
+		if s.Having != nil && !evalGroupHaving(row, s.Having) {
+			continue
+		}
+		rows = append(rows, row)
+	}
+
+	if len(s.OrderBy) > 0 {
+		sort.Slice(rows, func(i, j int) bool {
+			for _, o := range s.OrderBy {
+				cmp := compareValues(fmt.Sprint(rows[i][o.Col]), fmt.Sprint(rows[j][o.Col]))
+				if cmp != 0 {
+					if o.Desc {
+						return cmp > 0
+					}
+					return cmp < 0
+				}
+			}
+			return false
+		})
+	}
+	if s.Limit > 0 && len(rows) > s.Limit {
+		rows = rows[:s.Limit]
+	}
+	return rows, true
+}
+
+func evalColExpr(cols map[string]*columnar.ColumnData, rIdx int, ex Expr) bool {
+	switch e := ex.(type) {
+	case *BinaryExpr:
+		if e.Op == "AND" {
+			return evalColExpr(cols, rIdx, e.Left) && evalColExpr(cols, rIdx, e.Right)
+		}
+		return evalColExpr(cols, rIdx, e.Left) || evalColExpr(cols, rIdx, e.Right)
+	case *NotExpr:
+		return !evalColExpr(cols, rIdx, e.Inner)
+	case *IsNullExpr:
+		_, ok := cols[e.Col].ValueAt(rIdx)
+		if e.Negate {
+			return ok
+		}
+		return !ok
+	case *InExpr:
+		val, ok := cols[e.Col].ValueAt(rIdx)
+		hit := false
+		if ok {
+			for _, c := range e.Vals {
+				if strings.EqualFold(val, c) {
+					hit = true
+					break
+				}
+			}
+		}
+		if e.Negate {
+			return !hit
+		}
+		return hit
+	case *BetweenExpr:
+		val, ok := cols[e.Col].ValueAt(rIdx)
+		hit := ok && compareValues(val, e.Low) >= 0 && compareValues(val, e.High) <= 0
+		if e.Negate {
+			return !hit
+		}
+		return hit
+	case *CompareExpr:
+		val, ok := cols[e.Col].ValueAt(rIdx)
+		if !ok {
+			return false
+		}
+		switch e.Op {
+		case "=":
+			return strings.EqualFold(val, e.Val)
+		case "!=", "<>":
+			return !strings.EqualFold(val, e.Val)
+		case "<":
+			return compareValues(val, e.Val) < 0
+		case "<=":
+			return compareValues(val, e.Val) <= 0
+		case ">":
+			return compareValues(val, e.Val) > 0
+		case ">=":
+			return compareValues(val, e.Val) >= 0
+		case "LIKE":
+			return matchLike(strings.ToLower(val), strings.ToLower(e.Val))
+		case "CONTAINS", "MATCH":
+			return strings.Contains(strings.ToLower(val), strings.ToLower(e.Val))
+		}
+	}
+	return false
+}
