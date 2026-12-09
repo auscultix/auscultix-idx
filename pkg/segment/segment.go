@@ -71,13 +71,17 @@ type keyLoc struct {
 }
 
 type Reader struct {
-	Dir      string
-	Meta     Meta
-	Bloom    *bloom.Filter
-	Terms    []termEntry
-	Docs     []docLoc
-	Keys     []keyLoc
-	Dead     map[uint64]bool
+	Dir        string
+	Meta       Meta
+	Bloom      *bloom.Filter
+	Terms      []termEntry
+	Docs       []docLoc
+	Keys       []keyLoc
+	MinDocID   uint64
+	MaxDocID   uint64
+	MinKeyHash uint64
+	MaxKeyHash uint64
+	Dead       map[uint64]bool
 	Cols     *columnar.Reader
 	postF    *os.File
 	docsF    *os.File
@@ -530,6 +534,14 @@ func Open(dir string) (*Reader, error) {
 		docsF:   docsF,
 		zstdDec: dec,
 	}
+	if len(locs) > 0 {
+		r.MinDocID = locs[0].DocID
+		r.MaxDocID = locs[len(locs)-1].DocID
+	}
+	if len(keyLocs) > 0 {
+		r.MinKeyHash = keyLocs[0].KeyHash
+		r.MaxKeyHash = keyLocs[len(keyLocs)-1].KeyHash
+	}
 	r.refs.Store(1)
 	return r, nil
 }
@@ -678,7 +690,7 @@ func (r *Reader) LookupPrefix(prefix string) ([]posting.Entry, error) {
 
 // GetDoc binary-searches docidx.dat and decompresses only the single Zstd block holding docID.
 func (r *Reader) GetDoc(docID uint64) (*Document, bool, error) {
-	if r.IsDeleted(docID) || r.docsF == nil {
+	if r.docsF == nil || len(r.Docs) == 0 || docID < r.MinDocID || docID > r.MaxDocID || r.IsDeleted(docID) {
 		return nil, false, nil
 	}
 	idx := sort.Search(len(r.Docs), func(i int) bool {
@@ -740,7 +752,7 @@ func (r *Reader) GetDocsBatch(docIDs []uint64) (map[uint64]*Document, error) {
 	byBlock := make(map[uint64][]docLoc, len(docIDs))
 	blockOrder := make([]uint64, 0, len(docIDs))
 	for _, id := range docIDs {
-		if r.IsDeleted(id) {
+		if id < r.MinDocID || id > r.MaxDocID || r.IsDeleted(id) {
 			continue
 		}
 		idx := sort.Search(len(r.Docs), func(i int) bool {
@@ -820,6 +832,9 @@ func (r *Reader) FindDocIDByKey(key string) (uint64, bool, error) {
 		return 0, false, nil
 	}
 	kh := HashKey(key)
+	if kh < r.MinKeyHash || kh > r.MaxKeyHash {
+		return 0, false, nil
+	}
 	idx := sort.Search(len(r.Keys), func(i int) bool {
 		return r.Keys[i].KeyHash >= kh
 	})
@@ -841,6 +856,9 @@ func (r *Reader) FindDocIDByKey(key string) (uint64, bool, error) {
 
 // HasDoc returns true if docID exists in this segment's doc index.
 func (r *Reader) HasDoc(docID uint64) bool {
+	if len(r.Docs) == 0 || docID < r.MinDocID || docID > r.MaxDocID {
+		return false
+	}
 	idx := sort.Search(len(r.Docs), func(i int) bool {
 		return r.Docs[i].DocID >= docID
 	})

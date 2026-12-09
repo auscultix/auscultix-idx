@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"auscultix-idx/pkg/fsutil"
@@ -301,5 +302,56 @@ func TestSegmentRefCountDeferredDeletionAndBackgroundCompact(t *testing.T) {
 	defer st2.Close()
 	if stats := st2.Stats(); stats.TotalDocs != 5 || stats.SegmentCount != 1 {
 		t.Fatalf("expected 5 docs in 1 compacted segment, got %+v", stats)
+	}
+}
+
+func TestStoreGroupCommitBatchAndFencePointers(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir, Options{
+		FlushThresholdDocs:   5,
+		SyncPolicy:           fsutil.SyncAlways,
+		AutoCompactDeadRatio: 0.5,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Concurrent Group Commit Put under SyncAlways
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			if _, err := st.Put(fmt.Sprintf("gc-%d", id), []byte("group commit payload"), nil); err != nil {
+				t.Errorf("Put gc-%d: %v", id, err)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// 2. PutBatch across multiple segments (tests Fence Pointers MinDocID/MaxDocID)
+	batch := make([]BatchItem, 10)
+	for i := 0; i < 10; i++ {
+		batch[i] = BatchItem{
+			Key:     fmt.Sprintf("b-%d", i),
+			Payload: []byte(fmt.Sprintf("batch item %d", i)),
+		}
+	}
+	ids, err := st.PutBatch(batch)
+	if err != nil || len(ids) != 10 {
+		t.Fatalf("PutBatch: len=%d err=%v", len(ids), err)
+	}
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Fence Pointer lookup across multiple segments
+	got, ok, err := st.Get(ids[9])
+	if err != nil || !ok || got.Key != "b-9" {
+		t.Fatalf("expected b-9 via fence-pointer lookup, got ok=%v doc=%+v err=%v", ok, got, err)
+	}
+	if _, ok, _ := st.Get(999999); ok {
+		t.Fatalf("expected out-of-range docID to be pruned by fence pointers")
 	}
 }

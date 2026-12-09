@@ -36,11 +36,18 @@ type Manifest struct {
 }
 
 type Options struct {
-	FlushThresholdDocs  int
-	FlushThresholdBytes int64
-	Layout              segment.Layout
-	SyncPolicy          fsutil.SyncPolicy
-	AutoCompactSegments int
+	FlushThresholdDocs   int
+	FlushThresholdBytes  int64
+	Layout               segment.Layout
+	SyncPolicy           fsutil.SyncPolicy
+	AutoCompactSegments  int
+	AutoCompactDeadRatio float64
+}
+
+type BatchItem struct {
+	Key     string
+	Payload []byte
+	Fields  map[string]string
 }
 
 type Stats struct {
@@ -68,6 +75,10 @@ type Store struct {
 	compactWg  sync.WaitGroup
 	compacting atomic.Bool
 	closed     atomic.Bool
+	walSyncMu  sync.Mutex
+	walGroupMu sync.Mutex
+	walWaiters []chan error
+	walSyncing bool
 	dir        string
 	opts       Options
 	lock       *fsutil.Lock
@@ -284,10 +295,9 @@ func (s *Store) Close() error {
 
 // Put stores or updates an unstructured payload (text, JSON, or binary) with optional metadata fields.
 // If key is non-empty and already exists, the previous version is tombstoned (upsert semantics).
+// Under SyncAlways, concurrent Put calls coalesce into a single Group Commit fsync.
 func (s *Store) Put(key string, payload []byte, fields map[string]string) (uint64, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if key != "" {
 		if oldID, ok := s.findDocIDByKeyLocked(key); ok {
 			_ = s.deleteLocked(oldID, key)
@@ -302,17 +312,79 @@ func (s *Store) Put(key string, payload []byte, fields map[string]string) (uint6
 		Fields:  fields,
 		Payload: append([]byte(nil), payload...),
 	}
-	if err := s.appendWAL(1, doc); err != nil {
+	if err := s.appendWALNoSync(1, doc); err != nil {
+		s.mu.Unlock()
 		return 0, err
 	}
 	s.applyPut(doc)
 
+	flushed := false
 	if len(s.memDocs) >= s.opts.FlushThresholdDocs || (s.opts.FlushThresholdBytes > 0 && s.memBytes >= s.opts.FlushThresholdBytes) {
 		if err := s.flushLocked(); err != nil {
+			s.mu.Unlock()
+			return docID, err
+		}
+		flushed = true
+	}
+	syncAlways := s.opts.SyncPolicy == fsutil.SyncAlways
+	s.mu.Unlock()
+
+	if syncAlways && !flushed {
+		if err := s.syncWALGroup(); err != nil {
 			return docID, err
 		}
 	}
 	return docID, nil
+}
+
+// PutBatch inserts or upserts multiple documents in a single lock acquisition and single WAL write/fsync.
+func (s *Store) PutBatch(items []BatchItem) ([]uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ids := make([]uint64, 0, len(items))
+	var walBuf []byte
+	for _, it := range items {
+		if it.Key != "" {
+			if oldID, ok := s.findDocIDByKeyLocked(it.Key); ok {
+				_ = s.deleteLocked(oldID, it.Key)
+			}
+		}
+		docID := s.nextID
+		s.nextID++
+		doc := segment.Document{
+			ID:      docID,
+			Key:     it.Key,
+			Fields:  it.Fields,
+			Payload: append([]byte(nil), it.Payload...),
+		}
+		rec, err := encodeWALRecord(1, doc)
+		if err != nil {
+			return nil, err
+		}
+		walBuf = append(walBuf, rec...)
+		s.applyPut(doc)
+		ids = append(ids, docID)
+	}
+	if s.walF != nil && len(walBuf) > 0 {
+		if _, err := s.walF.Write(walBuf); err != nil {
+			return nil, err
+		}
+		if s.opts.SyncPolicy == fsutil.SyncAlways || s.opts.SyncPolicy == fsutil.SyncBatch {
+			s.walSyncMu.Lock()
+			err := s.walF.Sync()
+			s.walSyncMu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(s.memDocs) >= s.opts.FlushThresholdDocs || (s.opts.FlushThresholdBytes > 0 && s.memBytes >= s.opts.FlushThresholdBytes) {
+		if err := s.flushLocked(); err != nil {
+			return ids, err
+		}
+	}
+	return ids, nil
 }
 
 // GetByKey retrieves the latest live document for key in O(log N).
@@ -377,6 +449,16 @@ func (s *Store) deleteLocked(docID uint64, key string) error {
 	}
 	for _, seg := range s.segments {
 		_ = seg.MarkDeleted(docID)
+	}
+	if s.opts.AutoCompactDeadRatio > 0 && len(s.segments) > 0 {
+		total, dead := 0, 0
+		for _, seg := range s.segments {
+			total += seg.Meta.DocCount
+			dead += seg.DeadCount()
+		}
+		if total > 0 && float64(dead)/float64(total) >= s.opts.AutoCompactDeadRatio {
+			s.TriggerCompact()
+		}
 	}
 	return nil
 }
@@ -867,13 +949,10 @@ func (s *Store) applyPut(doc segment.Document) {
 	}
 }
 
-func (s *Store) appendWAL(op byte, doc segment.Document) error {
-	if s.walF == nil {
-		return nil
-	}
+func encodeWALRecord(op byte, doc segment.Document) ([]byte, error) {
 	recBytes, err := json.Marshal(doc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	buf := make([]byte, 9+len(recBytes))
 	buf[0] = op
@@ -881,13 +960,62 @@ func (s *Store) appendWAL(op byte, doc segment.Document) error {
 	copy(buf[9:], recBytes)
 	crc := crc32.ChecksumIEEE(buf[9:])
 	binary.LittleEndian.PutUint32(buf[5:9], crc)
-	if _, err = s.walF.Write(buf); err != nil {
+	return buf, nil
+}
+
+func (s *Store) appendWALNoSync(op byte, doc segment.Document) error {
+	if s.walF == nil {
+		return nil
+	}
+	buf, err := encodeWALRecord(op, doc)
+	if err != nil {
 		return err
 	}
-	if s.opts.SyncPolicy == fsutil.SyncAlways {
-		return s.walF.Sync()
+	_, err = s.walF.Write(buf)
+	return err
+}
+
+func (s *Store) appendWAL(op byte, doc segment.Document) error {
+	if err := s.appendWALNoSync(op, doc); err != nil {
+		return err
+	}
+	if s.walF != nil && s.opts.SyncPolicy == fsutil.SyncAlways {
+		s.walSyncMu.Lock()
+		err := s.walF.Sync()
+		s.walSyncMu.Unlock()
+		return err
 	}
 	return nil
+}
+
+func (s *Store) syncWALGroup() error {
+	s.walGroupMu.Lock()
+	if s.walSyncing {
+		ch := make(chan error, 1)
+		s.walWaiters = append(s.walWaiters, ch)
+		s.walGroupMu.Unlock()
+		return <-ch
+	}
+	s.walSyncing = true
+	s.walGroupMu.Unlock()
+
+	s.walSyncMu.Lock()
+	var err error
+	if s.walF != nil {
+		err = s.walF.Sync()
+	}
+	s.walSyncMu.Unlock()
+
+	s.walGroupMu.Lock()
+	waiters := s.walWaiters
+	s.walWaiters = nil
+	s.walSyncing = false
+	s.walGroupMu.Unlock()
+
+	for _, ch := range waiters {
+		ch <- err
+	}
+	return err
 }
 
 func (s *Store) replayWAL(walPath string) error {
