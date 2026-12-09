@@ -4,18 +4,20 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"time"
 
 	"auscultix-idx/pkg/appendlog"
+	"auscultix-idx/pkg/connector"
 	"auscultix-idx/pkg/dsl"
 	"auscultix-idx/pkg/store"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: auscultix-idx <sql|put|get|del|query|compact|append|verify|stats|bench> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: auscultix-idx <sql|serve|put|get|del|query|compact|append|verify|stats|bench> [flags]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]
@@ -178,6 +180,33 @@ func main() {
 		nDocs := fs.Int("n", 50000, "number of unstructured/JSON documents to index")
 		_ = fs.Parse(args)
 		runBench(*nDocs)
+
+	case "serve":
+		fs := flag.NewFlagSet("serve", flag.ExitOnError)
+		dbDir := fs.String("db", "idx_catalog", "catalog directory")
+		addr := fs.String("addr", ":8484", "HTTP listen address")
+		rpcAddr := fs.String("rpc-addr", ":8485", "Framed socket RPC listen address")
+		maxConns := fs.Int("max-conns", 64, "max concurrent pooled connections")
+		sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "session TTL")
+		_ = fs.Parse(args)
+
+		connMgr, err := connector.Open(*dbDir, connector.Options{
+			MaxOpenConns: *maxConns,
+			SessionTTL:   *sessionTTL,
+		})
+		fatalIf(err)
+		defer connMgr.Close()
+
+		if *rpcAddr != "" {
+			go func() {
+				fmt.Printf("auscultix-idx RPC socket listening on %s\n", *rpcAddr)
+				if err := connMgr.ListenAndServeRPC("tcp", *rpcAddr); err != nil {
+					fmt.Fprintln(os.Stderr, "rpc server error:", err)
+				}
+			}()
+		}
+		fmt.Printf("auscultix-idx HTTP connector listening on %s (catalog=%s)\n", *addr, *dbDir)
+		fatalIf(http.ListenAndServe(*addr, connMgr.Handler()))
 
 	default:
 		fatalIf(fmt.Errorf("unknown subcommand %q", sub))

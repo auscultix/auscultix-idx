@@ -283,6 +283,29 @@ func parseStatements(sql string) ([]any, error) {
 	return stmts, nil
 }
 
+// IsReadOnlySQL reports whether every statement in sql is read-only
+// (SELECT, SHOW TABLES, DESCRIBE, STATS, VERIFY).
+func IsReadOnlySQL(sql string) (bool, error) {
+	stmts, err := parseStatements(sql)
+	if err != nil {
+		return false, err
+	}
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *SelectStmt, *ShowTablesStmt, *DescribeTableStmt:
+			continue
+		case *SimpleStmt:
+			if s.Command == "STATS" || s.Command == "VERIFY" {
+				continue
+			}
+			return false, nil
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (p *parser) parseOne() (any, error) {
 	kw := p.peekUpper()
 	switch kw {

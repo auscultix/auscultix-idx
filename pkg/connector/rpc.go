@@ -1,0 +1,383 @@
+package connector
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+
+	"auscultix-idx/pkg/dsl"
+)
+
+const (
+	rpcMagic0 byte = 'A'
+	rpcMagic1 byte = 'X'
+	rpcVer    byte = 1
+
+	opPing          byte = 1
+	opCreateSession byte = 2
+	opRevokeSession byte = 3
+	opQuery         byte = 4
+	opStats         byte = 5
+
+	maxRPCFrameBytes = 32 * 1024 * 1024
+)
+
+type rpcQueryReq struct {
+	SessionID string `json:"sessionId,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+	SQL       string `json:"sql"`
+	All       bool   `json:"all,omitempty"`
+}
+
+type rpcQueryResp struct {
+	OK      bool          `json:"ok"`
+	Error   string        `json:"error,omitempty"`
+	Result  *dsl.Result   `json:"result,omitempty"`
+	Results []*dsl.Result `json:"results,omitempty"`
+}
+
+type rpcGenericResp struct {
+	OK      bool     `json:"ok"`
+	Error   string   `json:"error,omitempty"`
+	Session *Session `json:"session,omitempty"`
+	Stats   *Stats   `json:"stats,omitempty"`
+}
+
+// ListenAndServeRPC starts a persistent framed-socket RPC server on network/addr
+// (e.g., "tcp", ":8485" or "unix", "/tmp/auscultix-idx.sock").
+func (c *Connector) ListenAndServeRPC(network, addr string) error {
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		return err
+	}
+	return c.ServeRPC(ln)
+}
+
+// ServeRPC accepts persistent socket connections on ln and processes framed RPC calls.
+func (c *Connector) ServeRPC(ln net.Listener) error {
+	defer ln.Close()
+	go func() {
+		<-c.stopCh
+		_ = ln.Close()
+	}()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if c.closed.Load() {
+				return nil
+			}
+			return err
+		}
+		c.wg.Add(1)
+		go func(nc net.Conn) {
+			defer c.wg.Done()
+			c.handleRPCConn(nc)
+		}(conn)
+	}
+}
+
+func (c *Connector) handleRPCConn(nc net.Conn) {
+	defer nc.Close()
+	if tc, ok := nc.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+
+	// Acquire one pooled logical Connection for the lifetime of this socket
+	logical, err := c.Connect(context.Background(), ConnectOptions{})
+	if err != nil {
+		return
+	}
+	defer logical.Close()
+
+	r := bufio.NewReaderSize(nc, 64*1024)
+	w := bufio.NewWriterSize(nc, 64*1024)
+
+	for {
+		op, reqID, payload, err := readRPCFrame(r)
+		if err != nil {
+			return
+		}
+		respBytes := c.dispatchRPC(context.Background(), logical, op, payload)
+		if err := writeRPCFrame(w, op, reqID, respBytes); err != nil {
+			return
+		}
+		if err := w.Flush(); err != nil {
+			return
+		}
+	}
+}
+
+func (c *Connector) dispatchRPC(ctx context.Context, logical *Connection, op byte, payload []byte) []byte {
+	switch op {
+	case opPing:
+		err := logical.Ping(ctx)
+		if err != nil {
+			b, _ := json.Marshal(rpcGenericResp{OK: false, Error: err.Error()})
+			return b
+		}
+		b, _ := json.Marshal(rpcGenericResp{OK: true})
+		return b
+
+	case opCreateSession:
+		var opts SessionOptions
+		if len(payload) > 0 {
+			_ = json.Unmarshal(payload, &opts)
+		}
+		s, err := logical.BeginSession(opts)
+		if err != nil {
+			b, _ := json.Marshal(rpcGenericResp{OK: false, Error: err.Error()})
+			return b
+		}
+		b, _ := json.Marshal(rpcGenericResp{OK: true, Session: s})
+		return b
+
+	case opRevokeSession:
+		var req struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(payload, &req)
+		if err := c.RevokeSession(req.SessionID); err != nil {
+			b, _ := json.Marshal(rpcGenericResp{OK: false, Error: err.Error()})
+			return b
+		}
+		b, _ := json.Marshal(rpcGenericResp{OK: true})
+		return b
+
+	case opStats:
+		st := c.Stats()
+		b, _ := json.Marshal(rpcGenericResp{OK: true, Stats: &st})
+		return b
+
+	case opQuery:
+		var req rpcQueryReq
+		if err := json.Unmarshal(payload, &req); err != nil {
+			b, _ := json.Marshal(rpcQueryResp{OK: false, Error: "invalid query frame"})
+			return b
+		}
+		if req.SessionID != "" {
+			if err := logical.AttachSession(req.SessionID); err != nil {
+				b, _ := json.Marshal(rpcQueryResp{OK: false, Error: err.Error()})
+				return b
+			}
+		}
+		if req.ReadOnly {
+			logical.mu.Lock()
+			logical.readOnly = true
+			logical.mu.Unlock()
+		}
+		if req.All {
+			results, err := logical.ExecAll(ctx, req.SQL)
+			if err != nil {
+				b, _ := json.Marshal(rpcQueryResp{OK: false, Error: err.Error()})
+				return b
+			}
+			b, _ := json.Marshal(rpcQueryResp{OK: true, Results: results})
+			return b
+		}
+		res, err := logical.Exec(ctx, req.SQL)
+		if err != nil {
+			b, _ := json.Marshal(rpcQueryResp{OK: false, Error: err.Error()})
+			return b
+		}
+		b, _ := json.Marshal(rpcQueryResp{OK: true, Result: res})
+		return b
+
+	default:
+		b, _ := json.Marshal(rpcGenericResp{OK: false, Error: fmt.Sprintf("unknown rpc op %d", op)})
+		return b
+	}
+}
+
+func readRPCFrame(r io.Reader) (byte, uint32, []byte, error) {
+	var hdr [12]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, 0, nil, err
+	}
+	if hdr[0] != rpcMagic0 || hdr[1] != rpcMagic1 || hdr[2] != rpcVer {
+		return 0, 0, nil, fmt.Errorf("invalid RPC frame header")
+	}
+	op := hdr[3]
+	reqID := binary.LittleEndian.Uint32(hdr[4:8])
+	length := binary.LittleEndian.Uint32(hdr[8:12])
+	if length > maxRPCFrameBytes {
+		return 0, 0, nil, fmt.Errorf("RPC frame too large: %d", length)
+	}
+	payload := make([]byte, length)
+	if length > 0 {
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, 0, nil, err
+		}
+	}
+	return op, reqID, payload, nil
+}
+
+func writeRPCFrame(w io.Writer, op byte, reqID uint32, payload []byte) error {
+	var hdr [12]byte
+	hdr[0] = rpcMagic0
+	hdr[1] = rpcMagic1
+	hdr[2] = rpcVer
+	hdr[3] = op
+	binary.LittleEndian.PutUint32(hdr[4:8], reqID)
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(payload)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		if _, err := w.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RPCClient is a persistent, low-latency socket client for auscultix-idx RPC.
+type RPCClient struct {
+	mu    sync.Mutex
+	nc    net.Conn
+	r     *bufio.Reader
+	w     *bufio.Writer
+	seq   atomic.Uint32
+	sess  string
+	readO bool
+}
+
+func DialRPC(network, addr string, opts ConnectOptions) (*RPCClient, error) {
+	nc, err := net.Dial(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := nc.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	return &RPCClient{
+		nc:    nc,
+		r:     bufio.NewReaderSize(nc, 64*1024),
+		w:     bufio.NewWriterSize(nc, 64*1024),
+		sess:  opts.SessionID,
+		readO: opts.ReadOnly,
+	}, nil
+}
+
+func (rc *RPCClient) Close() error {
+	return rc.nc.Close()
+}
+
+func (rc *RPCClient) call(op byte, req any) ([]byte, error) {
+	var payload []byte
+	if req != nil {
+		var err error
+		payload, err = json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+	}
+	reqID := rc.seq.Add(1)
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if err := writeRPCFrame(rc.w, op, reqID, payload); err != nil {
+		return nil, err
+	}
+	if err := rc.w.Flush(); err != nil {
+		return nil, err
+	}
+	_, gotID, resp, err := readRPCFrame(rc.r)
+	if err != nil {
+		return nil, err
+	}
+	if gotID != reqID {
+		return nil, fmt.Errorf("mismatched RPC response id %d != %d", gotID, reqID)
+	}
+	return resp, nil
+}
+
+func (rc *RPCClient) Ping() error {
+	raw, err := rc.call(opPing, nil)
+	if err != nil {
+		return err
+	}
+	var out rpcGenericResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	if !out.OK {
+		return fmt.Errorf("%s", out.Error)
+	}
+	return nil
+}
+
+func (rc *RPCClient) BeginSession(opts SessionOptions) (*Session, error) {
+	raw, err := rc.call(opCreateSession, opts)
+	if err != nil {
+		return nil, err
+	}
+	var out rpcGenericResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if !out.OK {
+		return nil, fmt.Errorf("%s", out.Error)
+	}
+	rc.sess = out.Session.ID
+	return out.Session, nil
+}
+
+func (rc *RPCClient) Exec(sql string) (*dsl.Result, error) {
+	raw, err := rc.call(opQuery, rpcQueryReq{
+		SessionID: rc.sess,
+		ReadOnly:  rc.readO,
+		SQL:       sql,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out rpcQueryResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if !out.OK {
+		return nil, fmt.Errorf("%s", out.Error)
+	}
+	return out.Result, nil
+}
+
+func (rc *RPCClient) ExecAll(sql string) ([]*dsl.Result, error) {
+	raw, err := rc.call(opQuery, rpcQueryReq{
+		SessionID: rc.sess,
+		ReadOnly:  rc.readO,
+		SQL:       sql,
+		All:       true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out rpcQueryResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if !out.OK {
+		return nil, fmt.Errorf("%s", out.Error)
+	}
+	return out.Results, nil
+}
+
+func (rc *RPCClient) Stats() (*Stats, error) {
+	raw, err := rc.call(opStats, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out rpcGenericResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if !out.OK {
+		return nil, fmt.Errorf("%s", out.Error)
+	}
+	return out.Stats, nil
+}
