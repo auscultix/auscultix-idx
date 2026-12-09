@@ -12,10 +12,29 @@ import (
 func (c *Connector) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/health", c.handleHealth)
-	mux.HandleFunc("/v1/sessions", c.handleSessions)
-	mux.HandleFunc("/v1/sessions/", c.handleSessionByID)
-	mux.HandleFunc("/v1/query", c.handleQuery)
+	mux.HandleFunc("/v1/sessions", c.withAuth(c.handleSessions))
+	mux.HandleFunc("/v1/sessions/", c.withAuth(c.handleSessionByID))
+	mux.HandleFunc("/v1/query", c.withAuth(c.handleQuery))
 	return mux
+}
+
+func (c *Connector) withAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if c.opts.AuthToken != "" {
+			tok := r.Header.Get("X-Auth-Token")
+			if tok == "" {
+				auth := r.Header.Get("Authorization")
+				if strings.HasPrefix(auth, "Bearer ") {
+					tok = strings.TrimPrefix(auth, "Bearer ")
+				}
+			}
+			if tok != c.opts.AuthToken {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

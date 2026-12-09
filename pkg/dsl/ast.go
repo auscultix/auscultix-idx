@@ -157,10 +157,20 @@ type IsNullExpr struct {
 
 func (*IsNullExpr) isExpr() {}
 
+type JoinClause struct {
+	Type     string // "INNER" | "LEFT"
+	Table    string
+	Alias    string
+	LeftCol  string
+	RightCol string
+}
+
 type SelectStmt struct {
 	Distinct bool
 	Items    []SelectItem
 	Table    string
+	Alias    string
+	Join     *JoinClause
 	Where    Expr
 	GroupBy  []string
 	Having   Expr
@@ -216,6 +226,15 @@ type ShowTablesStmt struct{}
 
 type DescribeTableStmt struct {
 	Table string
+}
+
+type AlterTableStmt struct {
+	Table  string
+	Column ColumnDef
+}
+
+type TxStmt struct {
+	Action string // BEGIN | COMMIT | ROLLBACK
 }
 
 type parser struct {
@@ -319,12 +338,20 @@ func (p *parser) parseOne() (any, error) {
 		return p.parseDelete()
 	case "CREATE":
 		return p.parseCreateTable()
+	case "ALTER":
+		return p.parseAlterTable()
 	case "DROP":
 		return p.parseDropTable()
 	case "SHOW":
 		return p.parseShow()
 	case "DESCRIBE", "DESC":
 		return p.parseDescribe()
+	case "BEGIN", "COMMIT", "ROLLBACK":
+		p.next()
+		if kw == "BEGIN" {
+			_ = p.matchUpper("TRANSACTION")
+		}
+		return &TxStmt{Action: kw}, nil
 	case "COMPACT", "SEAL", "VERIFY", "STATS":
 		p.next()
 		tbl := ""
@@ -520,6 +547,37 @@ func (p *parser) parseDescribe() (*DescribeTableStmt, error) {
 	return &DescribeTableStmt{Table: strings.ToLower(tblTok.val)}, nil
 }
 
+func (p *parser) parseAlterTable() (*AlterTableStmt, error) {
+	p.next() // ALTER
+	if !p.matchUpper("TABLE") {
+		return nil, fmt.Errorf("expected TABLE after ALTER")
+	}
+	tblTok, ok := p.next()
+	if !ok || tblTok.val == ";" {
+		return nil, fmt.Errorf("expected table name")
+	}
+	if !p.matchUpper("ADD") {
+		return nil, fmt.Errorf("expected ADD in ALTER TABLE")
+	}
+	_ = p.matchUpper("COLUMN")
+	colTok, ok := p.next()
+	if !ok || colTok.val == ";" {
+		return nil, fmt.Errorf("expected column name")
+	}
+	colType := "STRING"
+	if nt, ok := p.peek(); ok && nt.val != ";" {
+		colType = strings.ToUpper(nt.val)
+		p.next()
+	}
+	return &AlterTableStmt{
+		Table: strings.ToLower(tblTok.val),
+		Column: ColumnDef{
+			Name: strings.ToLower(colTok.val),
+			Type: colType,
+		},
+	}, nil
+}
+
 func (p *parser) parseSelect() (*SelectStmt, error) {
 	p.next() // SELECT
 	st := &SelectStmt{Limit: 1000}
@@ -544,6 +602,60 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		return nil, fmt.Errorf("expected table name after FROM")
 	}
 	st.Table = tbl.val
+	if p.matchUpper("AS") {
+		if aTok, ok := p.next(); ok {
+			st.Alias = strings.ToLower(aTok.val)
+		}
+	} else if nt := p.peekUpper(); nt != "" && nt != ";" && nt != "WHERE" && nt != "GROUP" && nt != "HAVING" && nt != "ORDER" && nt != "LIMIT" && nt != "OFFSET" && nt != "JOIN" && nt != "INNER" && nt != "LEFT" {
+		st.Alias = strings.ToLower(nt)
+		p.next()
+	}
+
+	if p.peekUpper() == "INNER" || p.peekUpper() == "LEFT" || p.peekUpper() == "JOIN" {
+		joinType := "INNER"
+		if p.matchUpper("LEFT") {
+			joinType = "LEFT"
+			_ = p.matchUpper("OUTER")
+		} else {
+			_ = p.matchUpper("INNER")
+		}
+		if !p.matchUpper("JOIN") {
+			return nil, fmt.Errorf("expected JOIN")
+		}
+		jTbl, ok := p.next()
+		if !ok {
+			return nil, fmt.Errorf("expected table name after JOIN")
+		}
+		jc := &JoinClause{
+			Type:  joinType,
+			Table: strings.ToLower(jTbl.val),
+		}
+		if p.matchUpper("AS") {
+			if aTok, ok := p.next(); ok {
+				jc.Alias = strings.ToLower(aTok.val)
+			}
+		} else if nt := p.peekUpper(); nt != "" && nt != "ON" && nt != ";" {
+			jc.Alias = strings.ToLower(nt)
+			p.next()
+		}
+		if !p.matchUpper("ON") {
+			return nil, fmt.Errorf("expected ON in JOIN clause")
+		}
+		lCol, err := p.parseQualifiedIdent()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectSym("="); err != nil {
+			return nil, err
+		}
+		rCol, err := p.parseQualifiedIdent()
+		if err != nil {
+			return nil, err
+		}
+		jc.LeftCol = lCol
+		jc.RightCol = rCol
+		st.Join = jc
+	}
 
 	if p.matchUpper("WHERE") {
 		ex, err := p.parseOr()
@@ -618,12 +730,35 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 	return st, nil
 }
 
+func (p *parser) parseQualifiedIdent() (string, error) {
+	t, ok := p.next()
+	if !ok {
+		return "", fmt.Errorf("expected identifier")
+	}
+	ident := strings.ToLower(t.val)
+	if p.matchUpper(".") {
+		colTok, ok := p.next()
+		if !ok {
+			return "", fmt.Errorf("expected column name after '.'")
+		}
+		ident = ident + "." + strings.ToLower(colTok.val)
+	}
+	return ident, nil
+}
+
 func (p *parser) parseSelectItem() (SelectItem, error) {
 	t, ok := p.next()
 	if !ok {
 		return SelectItem{}, fmt.Errorf("unexpected EOF in select list")
 	}
-	item := SelectItem{Col: strings.ToLower(t.val)}
+	colName := strings.ToLower(t.val)
+	if p.peekUpper() == "." {
+		p.next()
+		if cTok, ok := p.next(); ok {
+			colName = colName + "." + strings.ToLower(cTok.val)
+		}
+	}
+	item := SelectItem{Col: colName}
 	upper := strings.ToUpper(t.val)
 	if (upper == "COUNT" || upper == "SUM" || upper == "AVG" || upper == "MIN" || upper == "MAX") && p.peekUpper() == "(" {
 		p.next() // (

@@ -37,6 +37,7 @@ type Manifest struct {
 
 type Options struct {
 	FlushThresholdDocs  int
+	FlushThresholdBytes int64
 	Layout              segment.Layout
 	SyncPolicy          fsutil.SyncPolicy
 	AutoCompactSegments int
@@ -77,6 +78,7 @@ type Store struct {
 	memIndex   map[string][]posting.Entry
 	memDead    map[uint64]bool
 	memKeys    map[string]uint64
+	memBytes   int64
 	segments   []*segment.Reader
 	segSeq     int
 }
@@ -305,7 +307,7 @@ func (s *Store) Put(key string, payload []byte, fields map[string]string) (uint6
 	}
 	s.applyPut(doc)
 
-	if len(s.memDocs) >= s.opts.FlushThresholdDocs {
+	if len(s.memDocs) >= s.opts.FlushThresholdDocs || (s.opts.FlushThresholdBytes > 0 && s.memBytes >= s.opts.FlushThresholdBytes) {
 		if err := s.flushLocked(); err != nil {
 			return docID, err
 		}
@@ -425,6 +427,7 @@ func (s *Store) flushLocked() error {
 	s.memIndex = map[string][]posting.Entry{}
 	s.memDead = map[uint64]bool{}
 	s.memKeys = map[string]uint64{}
+	s.memBytes = 0
 	if s.walF != nil {
 		if s.opts.SyncPolicy == fsutil.SyncBatch || s.opts.SyncPolicy == fsutil.SyncAlways {
 			_ = s.walF.Sync()
@@ -574,19 +577,33 @@ func (s *Store) compactSegments(flushFirst bool) error {
 }
 
 // Get retrieves a document by DocID in O(log N) by decompressing only its single Zstd block.
+// Segment I/O runs outside s.mu using Acquire/Release reference counting.
 func (s *Store) Get(docID uint64) (*segment.Document, bool, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	if s.memDead[docID] {
+		s.mu.RUnlock()
 		return nil, false, nil
 	}
 	if d, ok := s.memDocs[docID]; ok {
 		cp := d
+		s.mu.RUnlock()
 		return &cp, true, nil
 	}
-	for i := len(s.segments) - 1; i >= 0; i-- {
-		d, found, err := s.segments[i].GetDoc(docID)
+	segs := make([]*segment.Reader, 0, len(s.segments))
+	for _, seg := range s.segments {
+		if seg.Acquire() {
+			segs = append(segs, seg)
+		}
+	}
+	s.mu.RUnlock()
+	defer func() {
+		for _, seg := range segs {
+			seg.Release()
+		}
+	}()
+
+	for i := len(segs) - 1; i >= 0; i-- {
+		d, found, err := segs[i].GetDoc(docID)
 		if err != nil {
 			return nil, false, err
 		}
@@ -802,6 +819,10 @@ func (s *Store) Stats() Stats {
 
 func (s *Store) applyPut(doc segment.Document) {
 	s.memDocs[doc.ID] = doc
+	s.memBytes += int64(len(doc.Payload) + len(doc.Key))
+	for k, v := range doc.Fields {
+		s.memBytes += int64(len(k) + len(v))
+	}
 	if doc.Key != "" {
 		s.memKeys[doc.Key] = doc.ID
 	}

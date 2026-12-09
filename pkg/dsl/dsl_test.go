@@ -217,3 +217,59 @@ func TestDDLCatalogModesAndLayouts(t *testing.T) {
 		t.Fatalf("expected 1 table after DROP TABLE, got %+v err=%v", showAfter, err)
 	}
 }
+
+func TestSQLSchemaAlterTxAndJoin(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatalf("OpenCatalog: %v", err)
+	}
+	defer cat.Close()
+
+	// 1. Schema validation + ALTER TABLE
+	if _, err := cat.Exec(`
+		CREATE TABLE pkgs (pkg STRING, score FLOAT64) WITH (mode='mutable', layout='hybrid');
+		CREATE TABLE advisories (pkg STRING, cve STRING) WITH (mode='mutable', layout='hybrid');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.Exec(`INSERT INTO pkgs (key, pkg, score) VALUES ('p1', 'log4j', 'not-a-float')`); err == nil {
+		t.Fatalf("expected schema type error for non-float score")
+	}
+	if _, err := cat.Exec(`ALTER TABLE pkgs ADD COLUMN eco STRING`); err != nil {
+		t.Fatalf("ALTER TABLE: %v", err)
+	}
+
+	// 2. Transactions: ROLLBACK discards, COMMIT persists
+	if _, err := cat.Exec(`
+		BEGIN;
+		INSERT INTO pkgs (key, pkg, score, eco) VALUES ('p_tmp', 'temp-pkg', 1.0, 'npm');
+		ROLLBACK;
+	`); err != nil {
+		t.Fatalf("ROLLBACK tx: %v", err)
+	}
+	resAfterRollback, err := cat.Exec(`SELECT COUNT(*) AS cnt FROM pkgs`)
+	if err != nil || resAfterRollback.Rows[0]["cnt"] != 0 {
+		t.Fatalf("expected 0 rows after ROLLBACK, got %+v err=%v", resAfterRollback, err)
+	}
+
+	if _, err := cat.Exec(`
+		BEGIN;
+		INSERT INTO pkgs (key, pkg, score, eco) VALUES ('p1', 'log4j', 10.0, 'maven');
+		INSERT INTO pkgs (key, pkg, score, eco) VALUES ('p2', 'zlib', 7.5, 'c');
+		INSERT INTO advisories (key, pkg, cve) VALUES ('a1', 'log4j', 'CVE-2021-44228');
+		COMMIT;
+	`); err != nil {
+		t.Fatalf("COMMIT tx: %v", err)
+	}
+
+	// 3. INNER JOIN & LEFT JOIN
+	innerRes, err := cat.Exec(`SELECT p.pkg, a.cve FROM pkgs p INNER JOIN advisories a ON p.pkg = a.pkg`)
+	if err != nil || innerRes.Count != 1 || innerRes.Rows[0]["a.cve"] != "CVE-2021-44228" {
+		t.Fatalf("unexpected INNER JOIN result: %+v err=%v", innerRes, err)
+	}
+	leftRes, err := cat.Exec(`SELECT p.pkg, a.cve FROM pkgs p LEFT JOIN advisories a ON p.pkg = a.pkg`)
+	if err != nil || leftRes.Count != 2 {
+		t.Fatalf("expected 2 rows from LEFT JOIN, got %+v err=%v", leftRes, err)
+	}
+}

@@ -1,11 +1,13 @@
 package dsl
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -176,18 +178,30 @@ func (c *Catalog) Exec(sql string) (*Result, error) {
 }
 
 func (c *Catalog) ExecAll(sql string) ([]*Result, error) {
+	return c.ExecAllCtx(context.Background(), sql)
+}
+
+func (c *Catalog) ExecAllCtx(ctx context.Context, sql string) ([]*Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	stmts, err := parseStatements(sql)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]*Result, 0, len(stmts))
-	for _, st := range stmts {
+	inTx := false
+	var txQueue []any
+
+	execSingle := func(st any) (*Result, error) {
 		t0 := time.Now()
 		var res *Result
 		var execErr error
 		switch s := st.(type) {
 		case *CreateTableStmt:
 			res, execErr = c.execCreateTable(s)
+		case *AlterTableStmt:
+			res, execErr = c.execAlterTable(s)
 		case *DropTableStmt:
 			res, execErr = c.execDropTable(s)
 		case *ShowTablesStmt:
@@ -195,7 +209,11 @@ func (c *Catalog) ExecAll(sql string) ([]*Result, error) {
 		case *DescribeTableStmt:
 			res, execErr = c.execDescribeTable(s)
 		case *SelectStmt:
-			res, execErr = c.execOnTable(s.Table, s)
+			if s.Join != nil {
+				res, execErr = c.execSelectWithJoin(s)
+			} else {
+				res, execErr = c.execOnTable(s.Table, s)
+			}
 		case *InsertStmt:
 			res, execErr = c.execOnTable(s.Table, s)
 		case *UpdateStmt:
@@ -211,6 +229,61 @@ func (c *Catalog) ExecAll(sql string) ([]*Result, error) {
 			return nil, execErr
 		}
 		res.TookMs = float64(time.Since(t0).Microseconds()) / 1000.0
+		return res, nil
+	}
+
+	for _, st := range stmts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if tx, ok := st.(*TxStmt); ok {
+			switch tx.Action {
+			case "BEGIN":
+				if inTx {
+					return nil, fmt.Errorf("transaction already active")
+				}
+				inTx = true
+				txQueue = nil
+				out = append(out, &Result{Command: "BEGIN"})
+			case "ROLLBACK":
+				if !inTx {
+					return nil, fmt.Errorf("no active transaction to ROLLBACK")
+				}
+				inTx = false
+				txQueue = nil
+				out = append(out, &Result{Command: "ROLLBACK"})
+			case "COMMIT":
+				if !inTx {
+					return nil, fmt.Errorf("no active transaction to COMMIT")
+				}
+				inTx = false
+				committed := 0
+				for _, qst := range txQueue {
+					if _, err := execSingle(qst); err != nil {
+						txQueue = nil
+						return nil, fmt.Errorf("commit failed: %w", err)
+					}
+					committed++
+				}
+				txQueue = nil
+				out = append(out, &Result{Command: "COMMIT", Affected: committed})
+			}
+			continue
+		}
+
+		if inTx {
+			switch st.(type) {
+			case *InsertStmt, *UpdateStmt, *DeleteStmt:
+				txQueue = append(txQueue, st)
+				out = append(out, &Result{Command: "QUEUED"})
+				continue
+			}
+		}
+
+		res, err := execSingle(st)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, res)
 	}
 	return out, nil
@@ -226,7 +299,281 @@ func (c *Catalog) execOnTable(table string, st any) (*Result, error) {
 	if !ok {
 		return nil, fmt.Errorf("table %q does not exist", table)
 	}
+	switch s := st.(type) {
+	case *InsertStmt:
+		if err := validateInsertSchema(mt.spec.Columns, s); err != nil {
+			return nil, err
+		}
+	case *UpdateStmt:
+		if err := validateUpdateSchema(mt.spec.Columns, s); err != nil {
+			return nil, err
+		}
+	}
 	return execOne(mt.target, st)
+}
+
+func validateInsertSchema(cols []ColumnDef, s *InsertStmt) error {
+	if len(cols) == 0 {
+		return nil
+	}
+	colTypes := make(map[string]string, len(cols))
+	for _, col := range cols {
+		colTypes[strings.ToLower(col.Name)] = strings.ToUpper(col.Type)
+	}
+	for rIdx, row := range s.Rows {
+		for cIdx, colName := range s.Cols {
+			if cIdx >= len(row) {
+				continue
+			}
+			typ, ok := colTypes[strings.ToLower(colName)]
+			if !ok {
+				continue
+			}
+			if err := validateColumnValue(colName, typ, row[cIdx]); err != nil {
+				return fmt.Errorf("row %d: %w", rIdx+1, err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateUpdateSchema(cols []ColumnDef, s *UpdateStmt) error {
+	if len(cols) == 0 {
+		return nil
+	}
+	colTypes := make(map[string]string, len(cols))
+	for _, col := range cols {
+		colTypes[strings.ToLower(col.Name)] = strings.ToUpper(col.Type)
+	}
+	for k, v := range s.Sets {
+		if typ, ok := colTypes[strings.ToLower(k)]; ok {
+			if err := validateColumnValue(k, typ, v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateColumnValue(col, typ, val string) error {
+	if val == "" {
+		return nil
+	}
+	switch typ {
+	case "UINT64", "UINT":
+		if _, err := strconv.ParseUint(val, 10, 64); err != nil {
+			return fmt.Errorf("column %q expects %s, got %q", col, typ, val)
+		}
+	case "INT64", "INT", "INTEGER":
+		if _, err := strconv.ParseInt(val, 10, 64); err != nil {
+			return fmt.Errorf("column %q expects %s, got %q", col, typ, val)
+		}
+	case "FLOAT64", "FLOAT", "DOUBLE", "REAL":
+		if _, err := strconv.ParseFloat(val, 64); err != nil {
+			return fmt.Errorf("column %q expects %s, got %q", col, typ, val)
+		}
+	case "BOOL", "BOOLEAN":
+		if _, err := strconv.ParseBool(val); err != nil {
+			return fmt.Errorf("column %q expects %s, got %q", col, typ, val)
+		}
+	}
+	return nil
+}
+
+func (c *Catalog) execAlterTable(s *AlterTableStmt) (*Result, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	name := strings.ToLower(s.Table)
+	mt, ok := c.tables[name]
+	if !ok {
+		return nil, fmt.Errorf("table %q does not exist", name)
+	}
+	for _, existing := range mt.spec.Columns {
+		if strings.EqualFold(existing.Name, s.Column.Name) {
+			return nil, fmt.Errorf("column %q already exists on table %q", s.Column.Name, name)
+		}
+	}
+	mt.spec.Columns = append(mt.spec.Columns, s.Column)
+	if err := c.persistLocked(); err != nil {
+		mt.spec.Columns = mt.spec.Columns[:len(mt.spec.Columns)-1]
+		return nil, err
+	}
+	return &Result{
+		Command:  "ALTER TABLE",
+		Affected: 1,
+		Rows: []map[string]any{{
+			"table":  name,
+			"column": s.Column.Name,
+			"type":   s.Column.Type,
+		}},
+	}, nil
+}
+
+func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
+	c.mu.RLock()
+	leftMT, okL := c.tables[strings.ToLower(s.Table)]
+	rightMT, okR := c.tables[strings.ToLower(s.Join.Table)]
+	c.mu.RUnlock()
+	if !okL {
+		return nil, fmt.Errorf("table %q does not exist", s.Table)
+	}
+	if !okR {
+		return nil, fmt.Errorf("table %q does not exist", s.Join.Table)
+	}
+
+	leftDocs, err := leftMT.target.AllDocs()
+	if err != nil {
+		return nil, err
+	}
+	rightDocs, err := rightMT.target.AllDocs()
+	if err != nil {
+		return nil, err
+	}
+
+	leftAlias := s.Alias
+	if leftAlias == "" {
+		leftAlias = strings.ToLower(s.Table)
+	}
+	rightAlias := s.Join.Alias
+	if rightAlias == "" {
+		rightAlias = strings.ToLower(s.Join.Table)
+	}
+
+	stripPrefix := func(col, alias, tbl string) string {
+		col = strings.ToLower(col)
+		if p := alias + "."; strings.HasPrefix(col, p) {
+			return strings.TrimPrefix(col, p)
+		}
+		if p := strings.ToLower(tbl) + "."; strings.HasPrefix(col, p) {
+			return strings.TrimPrefix(col, p)
+		}
+		if idx := strings.IndexByte(col, '.'); idx >= 0 {
+			return col[idx+1:]
+		}
+		return col
+	}
+
+	leftKey := stripPrefix(s.Join.LeftCol, leftAlias, s.Table)
+	rightKey := stripPrefix(s.Join.RightCol, rightAlias, s.Join.Table)
+
+	rightIdx := make(map[string][]segment.Document, len(rightDocs))
+	for _, rd := range rightDocs {
+		val := docFieldStr(rd, rightKey)
+		if val != "" {
+			rightIdx[val] = append(rightIdx[val], rd)
+		}
+	}
+
+	mergeDoc := func(ld segment.Document, rd *segment.Document) segment.Document {
+		fields := make(map[string]string, len(ld.Fields)*2+8)
+		for k, v := range ld.Fields {
+			kl := strings.ToLower(k)
+			fields[kl] = v
+			fields[leftAlias+"."+kl] = v
+		}
+		if ld.Key != "" {
+			fields["key"] = ld.Key
+			fields[leftAlias+".key"] = ld.Key
+		}
+		if len(ld.Payload) > 0 {
+			fields["payload"] = string(ld.Payload)
+			fields[leftAlias+".payload"] = string(ld.Payload)
+		}
+		if rd != nil {
+			for k, v := range rd.Fields {
+				kl := strings.ToLower(k)
+				if _, exists := fields[kl]; !exists {
+					fields[kl] = v
+				}
+				fields[rightAlias+"."+kl] = v
+			}
+			if rd.Key != "" {
+				fields[rightAlias+".key"] = rd.Key
+			}
+			if len(rd.Payload) > 0 {
+				fields[rightAlias+".payload"] = string(rd.Payload)
+			}
+		}
+		return segment.Document{
+			ID:      ld.ID,
+			Key:     ld.Key,
+			Fields:  fields,
+			Payload: ld.Payload,
+		}
+	}
+
+	var matched []segment.Document
+	for _, ld := range leftDocs {
+		kVal := docFieldStr(ld, leftKey)
+		rList := rightIdx[kVal]
+		if len(rList) == 0 {
+			if s.Join.Type == "LEFT" {
+				md := mergeDoc(ld, nil)
+				if s.Where == nil || evalExpr(md, s.Where) {
+					matched = append(matched, md)
+				}
+			}
+			continue
+		}
+		for i := range rList {
+			md := mergeDoc(ld, &rList[i])
+			if s.Where == nil || evalExpr(md, s.Where) {
+				matched = append(matched, md)
+			}
+		}
+	}
+
+	rows := make([]map[string]any, 0, len(matched))
+	for _, d := range matched {
+		row := map[string]any{}
+		if len(s.Items) == 1 && s.Items[0].Col == "*" && s.Items[0].Func == "" {
+			for k, v := range d.Fields {
+				row[k] = v
+			}
+		} else {
+			for _, it := range s.Items {
+				outKey := it.Alias
+				if outKey == "" {
+					outKey = it.Col
+				}
+				row[outKey] = docFieldStr(d, it.Col)
+			}
+		}
+		rows = append(rows, row)
+	}
+
+	if s.Offset > 0 {
+		if s.Offset >= len(rows) {
+			rows = nil
+		} else {
+			rows = rows[s.Offset:]
+		}
+	}
+	if s.Limit > 0 && len(rows) > s.Limit {
+		rows = rows[:s.Limit]
+	}
+	return &Result{
+		Command: "SELECT",
+		Count:   len(rows),
+		Rows:    rows,
+	}, nil
+}
+
+func docFieldStr(d segment.Document, col string) string {
+	cl := strings.ToLower(col)
+	switch cl {
+	case "doc_id":
+		return strconv.FormatUint(d.ID, 10)
+	case "key":
+		return d.Key
+	case "payload":
+		return string(d.Payload)
+	}
+	if v, ok := d.Fields[cl]; ok {
+		return v
+	}
+	return ""
 }
 
 func (c *Catalog) execCreateTable(s *CreateTableStmt) (*Result, error) {

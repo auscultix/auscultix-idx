@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -196,5 +197,49 @@ func TestRPCSocketClientEndToEnd(t *testing.T) {
 	st, err := roClient.Stats()
 	if err != nil || st.RejectedWrites != 1 {
 		t.Fatalf("expected RejectedWrites=1 via RPC Stats, got %+v err=%v", st, err)
+	}
+}
+
+func TestConnectorAuthAndZstdRPC(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := Open(dir, Options{AuthToken: "secret-token-123"})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer mgr.Close()
+
+	// HTTP auth check
+	srv := httptest.NewServer(mgr.Handler())
+	defer srv.Close()
+	unauthResp, err := http.Post(srv.URL+"/v1/sessions", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil || unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth token, got %v err=%v", unauthResp, err)
+	}
+	unauthResp.Body.Close()
+
+	// RPC auth check + Zstd compressed large payload (> 1KB)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = mgr.ServeRPC(ln) }()
+
+	if _, err := DialRPC("tcp", ln.Addr().String(), ConnectOptions{AuthToken: "wrong"}); err == nil {
+		t.Fatalf("expected wrong AuthToken to fail")
+	}
+	rc, err := DialRPC("tcp", ln.Addr().String(), ConnectOptions{AuthToken: "secret-token-123"})
+	if err != nil {
+		t.Fatalf("DialRPC authed: %v", err)
+	}
+	defer rc.Close()
+
+	bigPayload := strings.Repeat("auscultix-zstd-rpc-frame-", 80) // > 1KB -> triggers rpcFlagZstd
+	results, err := rc.ExecAll(`
+		CREATE TABLE big_tbl (id UINT64, payload BYTES) WITH (mode='mutable', layout='hybrid');
+		INSERT INTO big_tbl (key, payload) VALUES ('b1', '` + bigPayload + `');
+		SELECT key, payload FROM big_tbl WHERE key = 'b1';
+	`)
+	if err != nil || len(results) != 3 || results[2].Rows[0]["payload"] != bigPayload {
+		t.Fatalf("unexpected Zstd RPC result: %+v err=%v", results, err)
 	}
 }

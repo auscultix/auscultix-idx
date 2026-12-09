@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"auscultix-idx/pkg/appendlog"
@@ -186,6 +189,7 @@ func main() {
 		dbDir := fs.String("db", "idx_catalog", "catalog directory")
 		addr := fs.String("addr", ":8484", "HTTP listen address")
 		rpcAddr := fs.String("rpc-addr", ":8485", "Framed socket RPC listen address")
+		authToken := fs.String("auth-token", "", "optional shared auth token")
 		maxConns := fs.Int("max-conns", 64, "max concurrent pooled connections")
 		sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "session TTL")
 		_ = fs.Parse(args)
@@ -193,9 +197,9 @@ func main() {
 		connMgr, err := connector.Open(*dbDir, connector.Options{
 			MaxOpenConns: *maxConns,
 			SessionTTL:   *sessionTTL,
+			AuthToken:    *authToken,
 		})
 		fatalIf(err)
-		defer connMgr.Close()
 
 		if *rpcAddr != "" {
 			go func() {
@@ -205,8 +209,28 @@ func main() {
 				}
 			}()
 		}
+
+		srv := &http.Server{
+			Addr:    *addr,
+			Handler: connMgr.Handler(),
+		}
+		sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		go func() {
+			<-sigCtx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutdownCtx)
+			_ = connMgr.Close()
+		}()
+
 		fmt.Printf("auscultix-idx HTTP connector listening on %s (catalog=%s)\n", *addr, *dbDir)
-		fatalIf(http.ListenAndServe(*addr, connMgr.Handler()))
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			_ = connMgr.Close()
+			fatalIf(err)
+		}
+		_ = connMgr.Close()
 
 	default:
 		fatalIf(fmt.Errorf("unknown subcommand %q", sub))

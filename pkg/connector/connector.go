@@ -27,6 +27,7 @@ type Options struct {
 	SessionTTL   time.Duration // default 30m
 	ReapInterval time.Duration // default 30s
 	QueryTimeout time.Duration // default 0 (no forced timeout unless ctx has deadline)
+	AuthToken    string        // optional shared secret for HTTP & RPC authentication
 }
 
 type ConnectOptions struct {
@@ -34,6 +35,7 @@ type ConnectOptions struct {
 	SessionID    string
 	ReadOnly     bool
 	DefaultTable string
+	AuthToken    string
 }
 
 type SessionOptions struct {
@@ -450,7 +452,7 @@ func (cn *Connection) ExecAll(ctx context.Context, sql string) ([]*dsl.Result, e
 	}
 	ch := make(chan execOut, 1)
 	go func() {
-		res, err := cn.connector.catalog.ExecAll(sql)
+		res, err := cn.connector.catalog.ExecAllCtx(ctx, sql)
 		ch <- execOut{res: res, err: err}
 	}()
 

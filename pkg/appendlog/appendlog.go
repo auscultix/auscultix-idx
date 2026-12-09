@@ -27,9 +27,10 @@ import (
 const defaultPartDocs = 20000
 
 type Options struct {
-	PartThresholdDocs int
-	Layout            segment.Layout
-	SyncPolicy        fsutil.SyncPolicy
+	PartThresholdDocs  int
+	PartThresholdBytes int64
+	Layout             segment.Layout
+	SyncPolicy         fsutil.SyncPolicy
 }
 
 type ChainLink struct {
@@ -54,6 +55,7 @@ type Log struct {
 	nextSeq  uint64
 	memDocs  []segment.Document
 	memIndex map[string][]posting.Entry
+	memBytes int64
 	parts    []*segment.Reader
 	partSeq  int
 	chain    []ChainLink
@@ -249,7 +251,7 @@ func (l *Log) AppendBatch(items []RecordInput) ([]uint64, error) {
 			}
 		}
 	}
-	if len(l.memDocs) >= l.opts.PartThresholdDocs {
+	if len(l.memDocs) >= l.opts.PartThresholdDocs || (l.opts.PartThresholdBytes > 0 && l.memBytes >= l.opts.PartThresholdBytes) {
 		if err := l.sealPartLocked(); err != nil {
 			return ids, err
 		}
@@ -303,6 +305,7 @@ func (l *Log) sealPartLocked() error {
 
 	l.memDocs = nil
 	l.memIndex = map[string][]posting.Entry{}
+	l.memBytes = 0
 	if l.walF != nil {
 		if l.opts.SyncPolicy == fsutil.SyncBatch || l.opts.SyncPolicy == fsutil.SyncAlways {
 			_ = l.walF.Sync()
@@ -526,6 +529,10 @@ func (l *Log) Stats() store.Stats {
 
 func (l *Log) applyAppend(doc segment.Document) {
 	l.memDocs = append(l.memDocs, doc)
+	l.memBytes += int64(len(doc.Payload) + len(doc.Key))
+	for k, v := range doc.Fields {
+		l.memBytes += int64(len(k) + len(v))
+	}
 	for tok, freq := range tokenizer.Tokenize(doc.Payload, doc.Fields) {
 		l.memIndex[tok] = append(l.memIndex[tok], posting.Entry{DocID: doc.ID, Freq: freq})
 	}

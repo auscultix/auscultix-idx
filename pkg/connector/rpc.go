@@ -12,20 +12,29 @@ import (
 	"sync/atomic"
 
 	"auscultix-idx/pkg/dsl"
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
 	rpcMagic0 byte = 'A'
 	rpcMagic1 byte = 'X'
 	rpcVer    byte = 1
+	rpcFlagZstd byte = 0x10
 
 	opPing          byte = 1
 	opCreateSession byte = 2
 	opRevokeSession byte = 3
 	opQuery         byte = 4
 	opStats         byte = 5
+	opAuth          byte = 6
 
-	maxRPCFrameBytes = 32 * 1024 * 1024
+	maxRPCFrameBytes   = 32 * 1024 * 1024
+	rpcCompressMinSize = 1024
+)
+
+var (
+	rpcZstdEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	rpcZstdDec, _ = zstd.NewReader(nil)
 )
 
 type rpcQueryReq struct {
@@ -97,13 +106,30 @@ func (c *Connector) handleRPCConn(nc net.Conn) {
 
 	r := bufio.NewReaderSize(nc, 64*1024)
 	w := bufio.NewWriterSize(nc, 64*1024)
+	authed := c.opts.AuthToken == ""
 
 	for {
 		op, reqID, payload, err := readRPCFrame(r)
 		if err != nil {
 			return
 		}
-		respBytes := c.dispatchRPC(context.Background(), logical, op, payload)
+		var respBytes []byte
+		if op == opAuth {
+			var req struct {
+				Token string `json:"token"`
+			}
+			_ = json.Unmarshal(payload, &req)
+			if c.opts.AuthToken == "" || req.Token == c.opts.AuthToken {
+				authed = true
+				respBytes, _ = json.Marshal(rpcGenericResp{OK: true})
+			} else {
+				respBytes, _ = json.Marshal(rpcGenericResp{OK: false, Error: "unauthorized"})
+			}
+		} else if !authed && op != opPing {
+			respBytes, _ = json.Marshal(rpcGenericResp{OK: false, Error: "unauthorized: authenticate with opAuth first"})
+		} else {
+			respBytes = c.dispatchRPC(context.Background(), logical, op, payload)
+		}
 		if err := writeRPCFrame(w, op, reqID, respBytes); err != nil {
 			return
 		}
@@ -199,9 +225,10 @@ func readRPCFrame(r io.Reader) (byte, uint32, []byte, error) {
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return 0, 0, nil, err
 	}
-	if hdr[0] != rpcMagic0 || hdr[1] != rpcMagic1 || hdr[2] != rpcVer {
+	if hdr[0] != rpcMagic0 || hdr[1] != rpcMagic1 || (hdr[2]&0x0F) != rpcVer {
 		return 0, 0, nil, fmt.Errorf("invalid RPC frame header")
 	}
+	flags := hdr[2] & 0xF0
 	op := hdr[3]
 	reqID := binary.LittleEndian.Uint32(hdr[4:8])
 	length := binary.LittleEndian.Uint32(hdr[8:12])
@@ -213,15 +240,30 @@ func readRPCFrame(r io.Reader) (byte, uint32, []byte, error) {
 		if _, err := io.ReadFull(r, payload); err != nil {
 			return 0, 0, nil, err
 		}
+		if flags&rpcFlagZstd != 0 {
+			dec, err := rpcZstdDec.DecodeAll(payload, nil)
+			if err != nil {
+				return 0, 0, nil, fmt.Errorf("decompress RPC frame: %w", err)
+			}
+			payload = dec
+		}
 	}
 	return op, reqID, payload, nil
 }
 
 func writeRPCFrame(w io.Writer, op byte, reqID uint32, payload []byte) error {
+	verFlags := rpcVer
+	if len(payload) >= rpcCompressMinSize && rpcZstdEnc != nil {
+		comp := rpcZstdEnc.EncodeAll(payload, nil)
+		if len(comp) < len(payload) {
+			payload = comp
+			verFlags |= rpcFlagZstd
+		}
+	}
 	var hdr [12]byte
 	hdr[0] = rpcMagic0
 	hdr[1] = rpcMagic1
-	hdr[2] = rpcVer
+	hdr[2] = verFlags
 	hdr[3] = op
 	binary.LittleEndian.PutUint32(hdr[4:8], reqID)
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(payload)))
@@ -255,13 +297,35 @@ func DialRPC(network, addr string, opts ConnectOptions) (*RPCClient, error) {
 	if tc, ok := nc.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	return &RPCClient{
+	rc := &RPCClient{
 		nc:    nc,
 		r:     bufio.NewReaderSize(nc, 64*1024),
 		w:     bufio.NewWriterSize(nc, 64*1024),
 		sess:  opts.SessionID,
 		readO: opts.ReadOnly,
-	}, nil
+	}
+	if opts.AuthToken != "" {
+		if err := rc.Authenticate(opts.AuthToken); err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+	}
+	return rc, nil
+}
+
+func (rc *RPCClient) Authenticate(token string) error {
+	raw, err := rc.call(opAuth, map[string]string{"token": token})
+	if err != nil {
+		return err
+	}
+	var out rpcGenericResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	if !out.OK {
+		return fmt.Errorf("%s", out.Error)
+	}
+	return nil
 }
 
 func (rc *RPCClient) Close() error {

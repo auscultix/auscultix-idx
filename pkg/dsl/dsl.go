@@ -3,6 +3,7 @@
 package dsl
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -102,12 +103,23 @@ func Exec(target Target, sql string) (*Result, error) {
 
 // ExecAll parses and executes one or more semicolon-separated SQL statements.
 func ExecAll(target Target, sql string) ([]*Result, error) {
+	return ExecAllCtx(context.Background(), target, sql)
+}
+
+// ExecAllCtx parses and executes one or more semicolon-separated SQL statements with cancellation support.
+func ExecAllCtx(ctx context.Context, target Target, sql string) ([]*Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	stmts, err := parseStatements(sql)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]*Result, 0, len(stmts))
 	for _, st := range stmts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		res, err := execOne(target, st)
 		if err != nil {
 			return nil, err
