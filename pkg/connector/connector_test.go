@@ -314,3 +314,56 @@ func TestRPCTLSHandshake(t *testing.T) {
 		t.Fatalf("TLS RPC Ping: %v", err)
 	}
 }
+
+func TestHTTPSessionBoundTransactionY4(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := Open(dir, Options{MaxOpenConns: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	srv := httptest.NewServer(mgr.Handler())
+	defer srv.Close()
+
+	// Create session
+	sResp, err := http.Post(srv.URL+"/v1/sessions", "application/json", bytes.NewBufferString(`{"clientId":"tx-client"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess Session
+	_ = json.NewDecoder(sResp.Body).Decode(&sess)
+	sResp.Body.Close()
+
+	postSQL := func(sqlStr string) map[string]any {
+		body, _ := json.Marshal(map[string]any{"sessionId": sess.ID, "sql": sqlStr})
+		r, err := http.Post(srv.URL+"/v1/query", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("query %q failed (%d): %v", sqlStr, r.StatusCode, out)
+		}
+		return out
+	}
+
+	postSQL(`CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name STRING) WITH (mode='mutable', layout='row')`)
+	postSQL(`BEGIN`)
+	postSQL(`INSERT INTO items (name) VALUES ('uncommitted-item')`)
+
+	// Read-your-own-writes across separate HTTP request in same session
+	sel := postSQL(`SELECT name FROM items WHERE name = 'uncommitted-item'`)
+	if int(sel["count"].(float64)) != 1 {
+		t.Fatalf("Y-4 read-your-own-writes failed: %+v", sel)
+	}
+
+	// Rollback across separate HTTP request
+	postSQL(`ROLLBACK`)
+	afterRB := postSQL(`SELECT name FROM items`)
+	if cnt, _ := afterRB["count"].(float64); int(cnt) != 0 {
+		t.Fatalf("Y-4 rollback failed: expected 0 rows, got %+v", afterRB)
+	}
+}

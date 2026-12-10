@@ -28,6 +28,16 @@ func (c *Catalog) NewTxState() *TxState {
 	return &TxState{}
 }
 
+func (tx *TxState) IsActive() bool {
+	if tx == nil {
+		return false
+	}
+	tx.mu.Lock()
+	a := tx.active
+	tx.mu.Unlock()
+	return a
+}
+
 func (tx *TxState) recordUndo(table string, docID uint64, prev *segment.Document, prevSeq uint64) {
 	if tx == nil || !tx.active {
 		return
@@ -54,6 +64,10 @@ func (tx *TxState) recordUndo(table string, docID uint64, prev *segment.Document
 		prevDoc: cp,
 		prevSeq: prevSeq,
 	})
+}
+
+func (c *Catalog) RollbackTx(tx *TxState) error {
+	return c.rollbackTx(tx)
 }
 
 func (c *Catalog) rollbackTx(tx *TxState) error {
@@ -384,6 +398,9 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				if !found || prevDoc == nil {
 					continue
 				}
+				if s.ConflictWhere != nil && !evalExpr(*prevDoc, s.ConflictWhere) {
+					continue
+				}
 				mt.unindexDocLocked(*prevDoc)
 				newFields := map[string]string{}
 				for k, v := range prevDoc.Fields {
@@ -391,14 +408,30 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				}
 				newPayload := prevDoc.Payload
 				newKey := prevDoc.Key
-				for k, v := range s.ConflictSets {
+				for k, sv := range s.ConflictSets {
+					val := sv.Literal
+					if sv.ExcludedCol != "" {
+						if ev, ok := docField(cand, sv.ExcludedCol); ok {
+							val = ev
+						} else {
+							val = "NULL"
+						}
+					}
 					switch k {
 					case "key":
-						newKey = v
+						newKey = val
 					case "payload":
-						newPayload = []byte(v)
+						if strings.EqualFold(val, "NULL") {
+							newPayload = nil
+						} else {
+							newPayload = []byte(val)
+						}
 					default:
-						newFields[k] = v
+						if strings.EqualFold(val, "NULL") {
+							delete(newFields, k)
+						} else {
+							newFields[k] = val
+						}
 					}
 				}
 				_ = mt.target.Delete(existingID)

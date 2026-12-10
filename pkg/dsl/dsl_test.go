@@ -1,8 +1,10 @@
 package dsl
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"auscultix-idx/pkg/appendlog"
@@ -435,5 +437,47 @@ func TestMigrationP0FixesAndFeatures(t *testing.T) {
 	resTxCheck, err := cat.Exec(`SELECT id FROM projects WHERE name = 'tx-ok'`)
 	if err != nil || resTxCheck.Count != 0 {
 		t.Fatalf("X-5/P0-5 failed: expected first INSERT to be rolled back atomically, got %+v err=%v", resTxCheck, err)
+	}
+
+	// Y-1: SELECT without LIMIT returns > 1000 rows (no silent 1000-row cap)
+	if _, err := cat.Exec(`CREATE TABLE big_rows (n INT64) WITH (mode='mutable', layout='row')`); err != nil {
+		t.Fatal(err)
+	}
+	var vals []string
+	for i := 1; i <= 1205; i++ {
+		vals = append(vals, fmt.Sprintf("(%d)", i))
+	}
+	if _, err := cat.Exec(`INSERT INTO big_rows (n) VALUES ` + strings.Join(vals, ",")); err != nil {
+		t.Fatal(err)
+	}
+	resAll, err := cat.Exec(`SELECT n FROM big_rows ORDER BY n ASC`)
+	if err != nil || resAll.Count != 1205 {
+		t.Fatalf("Y-1 failed: expected 1205 rows without LIMIT, got %d (err=%v)", resAll.Count, err)
+	}
+
+	// Y-2 & Y-3: ON CONFLICT DO UPDATE SET col = excluded.col WHERE ...
+	if _, err := cat.Exec(`
+		INSERT INTO sast_triage (project_id, fingerprint, status)
+		VALUES (1, 'fp-abc', 'IGNORED')
+		ON CONFLICT (project_id, fingerprint) DO UPDATE SET status = excluded.status WHERE status = 'OPEN'
+	`); err != nil {
+		t.Fatalf("Y-3 skipped update failed: %v", err)
+	}
+	// Since status is currently 'FIXED' (not 'OPEN'), WHERE status = 'OPEN' must NOT overwrite it
+	resNotOverwritten, err := cat.Exec(`SELECT status FROM sast_triage WHERE fingerprint = 'fp-abc'`)
+	if err != nil || resNotOverwritten.Rows[0]["status"] != "FIXED" {
+		t.Fatalf("Y-3 failed: expected status to remain FIXED, got %+v", resNotOverwritten)
+	}
+	// Now match WHERE status = 'FIXED' and copy excluded.status
+	if _, err := cat.Exec(`
+		INSERT INTO sast_triage (project_id, fingerprint, status)
+		VALUES (1, 'fp-abc', 'VERIFIED')
+		ON CONFLICT (project_id, fingerprint) DO UPDATE SET status = excluded.status WHERE status = 'FIXED'
+	`); err != nil {
+		t.Fatalf("Y-2 excluded.status failed: %v", err)
+	}
+	resUpdatedExcl, err := cat.Exec(`SELECT status FROM sast_triage WHERE fingerprint = 'fp-abc'`)
+	if err != nil || resUpdatedExcl.Rows[0]["status"] != "VERIFIED" {
+		t.Fatalf("Y-2 failed: expected status=VERIFIED from excluded.status, got %+v", resUpdatedExcl)
 	}
 }

@@ -188,11 +188,17 @@ type SelectStmt struct {
 	Offset   int
 }
 
+type ConflictSetVal struct {
+	Literal     string
+	ExcludedCol string
+}
+
 type InsertStmt struct {
 	Command        string // INSERT | UPSERT | APPEND
 	ConflictPolicy string // "" | "REPLACE" | "IGNORE" | "UPDATE"
 	ConflictCols   []string
-	ConflictSets   map[string]string
+	ConflictSets   map[string]ConflictSetVal
+	ConflictWhere  Expr
 	Table          string
 	Cols           []string
 	Rows           [][]string
@@ -719,7 +725,7 @@ func (p *parser) parseAlterTable() (*AlterTableStmt, error) {
 
 func (p *parser) parseSelect() (*SelectStmt, error) {
 	p.next() // SELECT
-	st := &SelectStmt{Limit: 1000}
+	st := &SelectStmt{Limit: 0}
 	if p.matchUpper("DISTINCT") {
 		st.Distinct = true
 	}
@@ -1011,8 +1017,8 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 				return nil, fmt.Errorf("expected SET after DO UPDATE")
 			}
 			st.ConflictPolicy = "UPDATE"
-			st.ConflictSets = map[string]string{}
-			for p.pos < len(p.toks) && p.peekUpper() != ";" {
+			st.ConflictSets = map[string]ConflictSetVal{}
+			for p.pos < len(p.toks) && p.peekUpper() != ";" && p.peekUpper() != "WHERE" {
 				if p.matchUpper(",") {
 					continue
 				}
@@ -1027,7 +1033,27 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 				if !ok {
 					return nil, fmt.Errorf("expected value in DO UPDATE SET")
 				}
-				st.ConflictSets[strings.ToLower(col.val)] = val.val
+				if val.kind == "ident" && strings.EqualFold(val.val, "excluded") && p.peekUpper() == "." {
+					p.next() // .
+					refCol, ok := p.next()
+					if !ok {
+						return nil, fmt.Errorf("expected column name after excluded.")
+					}
+					st.ConflictSets[strings.ToLower(col.val)] = ConflictSetVal{
+						ExcludedCol: strings.ToLower(refCol.val),
+					}
+				} else {
+					st.ConflictSets[strings.ToLower(col.val)] = ConflictSetVal{
+						Literal: val.val,
+					}
+				}
+			}
+			if p.matchUpper("WHERE") {
+				ex, err := p.parseOr()
+				if err != nil {
+					return nil, err
+				}
+				st.ConflictWhere = ex
 			}
 		} else {
 			return nil, fmt.Errorf("expected NOTHING or UPDATE after DO")

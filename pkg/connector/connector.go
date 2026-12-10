@@ -61,6 +61,7 @@ type Session struct {
 	ExpiresAt    time.Time         `json:"expiresAt"`
 	QueryCount   uint64            `json:"queryCount"`
 	ttl          time.Duration
+	tx           *dsl.TxState
 }
 
 type Stats struct {
@@ -185,16 +186,21 @@ func (c *Connector) reapLoop() {
 // ReapExpired removes all sessions whose ExpiresAt has passed.
 func (c *Connector) ReapExpired() int {
 	now := time.Now()
+	var expired []*Session
 	c.sessMu.Lock()
-	defer c.sessMu.Unlock()
-	removed := 0
 	for id, s := range c.sessions {
 		if !s.ExpiresAt.IsZero() && now.After(s.ExpiresAt) {
 			delete(c.sessions, id)
-			removed++
+			expired = append(expired, s)
 		}
 	}
-	return removed
+	c.sessMu.Unlock()
+	for _, s := range expired {
+		if s.tx != nil && s.tx.IsActive() && c.catalog != nil {
+			_ = c.catalog.RollbackTx(s.tx)
+		}
+	}
+	return len(expired)
 }
 
 func (c *Connector) CreateSession(opts SessionOptions) (*Session, error) {
@@ -225,6 +231,7 @@ func (c *Connector) CreateSession(opts SessionOptions) (*Session, error) {
 		LastActiveAt: now,
 		ExpiresAt:    now.Add(ttl),
 		ttl:          ttl,
+		tx:           c.catalog.NewTxState(),
 	}
 
 	c.sessMu.Lock()
@@ -257,11 +264,16 @@ func (c *Connector) GetSession(id string) (*Session, error) {
 
 func (c *Connector) RevokeSession(id string) error {
 	c.sessMu.Lock()
-	defer c.sessMu.Unlock()
-	if _, ok := c.sessions[id]; !ok {
+	s, ok := c.sessions[id]
+	if !ok {
+		c.sessMu.Unlock()
 		return fmt.Errorf("session %q not found", id)
 	}
 	delete(c.sessions, id)
+	c.sessMu.Unlock()
+	if s.tx != nil && s.tx.IsActive() && c.catalog != nil {
+		_ = c.catalog.RollbackTx(s.tx)
+	}
 	return nil
 }
 
@@ -374,6 +386,9 @@ func (cn *Connection) AttachSession(sessionID string) error {
 		return err
 	}
 	cn.sessionID = s.ID
+	if s.tx != nil {
+		cn.tx = s.tx
+	}
 	if s.ReadOnly {
 		cn.readOnly = true
 	}
