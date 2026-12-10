@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,9 +26,43 @@ type undoEntry struct {
 type tableStage struct {
 	puts      map[uint64]segment.Document
 	deletes   map[uint64]bool
+	uniqueIdx map[string]map[string]uint64
 	nextSeq   uint64
 	seqInit   bool
 	affected  int
+}
+
+func (st *tableStage) putDoc(mt *managedTable, doc segment.Document) {
+	st.puts[doc.ID] = doc
+	if st.uniqueIdx == nil {
+		st.uniqueIdx = map[string]map[string]uint64{}
+	}
+	for _, ck := range mt.constraintListLocked() {
+		if kv, ok := compositeKeyValue(ck.cols, doc); ok {
+			if st.uniqueIdx[ck.id] == nil {
+				st.uniqueIdx[ck.id] = map[string]uint64{}
+			}
+			st.uniqueIdx[ck.id][kv] = doc.ID
+		}
+	}
+}
+
+func (st *tableStage) deleteStagedDoc(mt *managedTable, id uint64) {
+	old, ok := st.puts[id]
+	if !ok {
+		return
+	}
+	delete(st.puts, id)
+	if st.uniqueIdx == nil {
+		return
+	}
+	for _, ck := range mt.constraintListLocked() {
+		if kv, ok := compositeKeyValue(ck.cols, old); ok {
+			if m := st.uniqueIdx[ck.id]; m != nil && m[kv] == id {
+				delete(m, kv)
+			}
+		}
+	}
 }
 
 // TxState tracks staged writes (for isolation & crash safety) and undo records
@@ -166,9 +201,9 @@ func (c *Catalog) releaseWriteLock(tx *TxState) {
 
 type commitJournalEntry struct {
 	Table   string             `json:"table"`
-	PrevSeq uint64             `json:"prevSeq"`
-	Restore []segment.Document `json:"restore,omitempty"`
-	NewIDs  []uint64           `json:"newIDs,omitempty"`
+	Deletes []uint64           `json:"deletes,omitempty"`
+	Puts    []segment.Document `json:"puts,omitempty"`
+	NextSeq uint64             `json:"nextSeq,omitempty"`
 }
 
 type commitJournal struct {
@@ -179,46 +214,122 @@ func (c *Catalog) journalPath() string {
 	return filepath.Join(c.dir, "tx_commit_journal.json")
 }
 
+func docContentSignature(d segment.Document) string {
+	var b strings.Builder
+	b.WriteString(d.Key)
+	b.WriteByte(0)
+	b.Write(d.Payload)
+	b.WriteByte(0)
+	if len(d.Fields) > 0 {
+		keys := make([]string, 0, len(d.Fields))
+		for k := range d.Fields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(d.Fields[k])
+			b.WriteByte(0)
+		}
+	}
+	return b.String()
+}
+
+func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, error) {
+	total := 0
+	for _, ent := range j.Entries {
+		c.mu.RLock()
+		mt, ok := c.tables[strings.ToLower(ent.Table)]
+		c.mu.RUnlock()
+		if !ok {
+			continue
+		}
+		mt.idxMu.Lock()
+		for _, delID := range ent.Deletes {
+			cur, found, gerr := mt.target.Get(delID)
+			if gerr != nil {
+				mt.idxMu.Unlock()
+				return total, gerr
+			}
+			if found && cur != nil {
+				mt.unindexDocLocked(*cur)
+				if err := mt.target.Delete(delID); err != nil {
+					mt.idxMu.Unlock()
+					return total, err
+				}
+				total++
+			}
+		}
+
+		// When recovering without PK/UK constraints, track existing doc signatures so we never duplicate rows.
+		var existingSigs map[string]int
+		hasConstraints := len(mt.constraintListLocked()) > 0
+		if recovering && !hasConstraints && len(ent.Puts) > 0 {
+			existingDocs, err := mt.target.AllDocs()
+			if err != nil {
+				mt.idxMu.Unlock()
+				return total, err
+			}
+			existingSigs = make(map[string]int, len(existingDocs))
+			for _, ed := range existingDocs {
+				existingSigs[docContentSignature(ed)]++
+			}
+		}
+
+		for _, doc := range ent.Puts {
+			if recovering {
+				if hasConstraints {
+					if _, _, conflict := mt.findConflictLocked(doc, nil); conflict {
+						continue
+					}
+				} else if existingSigs != nil {
+					sig := docContentSignature(doc)
+					if existingSigs[sig] > 0 {
+						existingSigs[sig]--
+						continue
+					}
+				}
+			}
+			newID, err := mt.target.Put(doc.Key, doc.Payload, doc.Fields)
+			if err != nil {
+				mt.idxMu.Unlock()
+				return total, err
+			}
+			doc.ID = newID
+			mt.indexDocLocked(doc)
+			total++
+		}
+		if ent.NextSeq > mt.spec.NextSeq {
+			mt.spec.NextSeq = ent.NextSeq
+		}
+		mt.idxMu.Unlock()
+	}
+	return total, nil
+}
+
 func (c *Catalog) recoverCommitJournal() error {
 	raw, err := os.ReadFile(c.journalPath())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("read tx_commit_journal.json: %w", err)
 	}
 	var j commitJournal
 	if err := json.Unmarshal(raw, &j); err != nil {
-		_ = os.Remove(c.journalPath())
-		return nil
+		return fmt.Errorf("corrupt tx_commit_journal.json: %w", err)
 	}
-	for _, ent := range j.Entries {
-		mt, ok := c.tables[strings.ToLower(ent.Table)]
-		if !ok {
-			continue
-		}
-		mt.idxMu.Lock()
-		for _, nid := range ent.NewIDs {
-			if cur, found, _ := mt.target.Get(nid); found && cur != nil {
-				mt.unindexDocLocked(*cur)
-			}
-			_ = mt.target.Delete(nid)
-		}
-		for _, prev := range ent.Restore {
-			if newID, perr := mt.target.Put(prev.Key, prev.Payload, prev.Fields); perr == nil {
-				restored := prev
-				restored.ID = newID
-				mt.indexDocLocked(restored)
-			}
-		}
-		mt.spec.NextSeq = ent.PrevSeq
-		mt.idxMu.Unlock()
+	if _, err := c.applyCommitJournal(&j, true); err != nil {
+		return err
 	}
 	c.mu.Lock()
-	_ = c.persistLocked()
+	err = c.persistLocked()
 	c.mu.Unlock()
-	_ = os.Remove(c.journalPath())
-	return nil
+	if err != nil {
+		return err
+	}
+	return os.Remove(c.journalPath())
 }
 
 func (c *Catalog) commitTx(tx *TxState) (int, error) {
@@ -233,72 +344,63 @@ func (c *Catalog) commitTx(tx *TxState) (int, error) {
 
 	if len(staged) == 0 {
 		c.mu.Lock()
-		_ = c.persistLocked()
+		err := c.persistLocked()
 		c.mu.Unlock()
-		return 0, nil
+		return 0, err
 	}
 
-	// Build crash-recovery journal for deletes/seq before mutating mt.target
+	// Build complete Redo journal BEFORE mutating any table on disk.
 	var j commitJournal
-	for tbl, st := range staged {
-		c.mu.RLock()
-		mt, ok := c.tables[tbl]
-		c.mu.RUnlock()
-		if !ok {
-			continue
+	tblNames := make([]string, 0, len(staged))
+	for tbl := range staged {
+		tblNames = append(tblNames, tbl)
+	}
+	sort.Strings(tblNames)
+
+	for _, tbl := range tblNames {
+		st := staged[tbl]
+		ent := commitJournalEntry{Table: tbl}
+		if st.seqInit {
+			ent.NextSeq = st.nextSeq
 		}
-		ent := commitJournalEntry{Table: tbl, PrevSeq: mt.spec.NextSeq}
-		for delID := range st.deletes {
-			if prev, found, _ := mt.target.Get(delID); found && prev != nil {
-				ent.Restore = append(ent.Restore, *prev)
+		if len(st.deletes) > 0 {
+			ent.Deletes = make([]uint64, 0, len(st.deletes))
+			for delID := range st.deletes {
+				ent.Deletes = append(ent.Deletes, delID)
 			}
+			sort.Slice(ent.Deletes, func(i, k int) bool { return ent.Deletes[i] < ent.Deletes[k] })
+		}
+		if len(st.puts) > 0 {
+			ent.Puts = make([]segment.Document, 0, len(st.puts))
+			for _, d := range st.puts {
+				ent.Puts = append(ent.Puts, d)
+			}
+			sort.Slice(ent.Puts, func(i, k int) bool { return ent.Puts[i].ID < ent.Puts[k].ID })
 		}
 		j.Entries = append(j.Entries, ent)
 	}
-	if jRaw, err := json.Marshal(j); err == nil {
-		_ = fsutil.WriteFileAtomic(c.journalPath(), jRaw, 0644)
+
+	jRaw, err := json.Marshal(j)
+	if err != nil {
+		return 0, fmt.Errorf("marshal commit journal: %w", err)
+	}
+	if err := fsutil.WriteFileAtomic(c.journalPath(), jRaw, 0644); err != nil {
+		return 0, fmt.Errorf("write commit journal: %w", err)
 	}
 
-	total := 0
-	for tbl, st := range staged {
-		c.mu.RLock()
-		mt, ok := c.tables[tbl]
-		c.mu.RUnlock()
-		if !ok {
-			continue
-		}
-		mt.idxMu.Lock()
-		for delID := range st.deletes {
-			if cur, found, _ := mt.target.Get(delID); found && cur != nil {
-				mt.unindexDocLocked(*cur)
-			}
-			if err := mt.target.Delete(delID); err != nil {
-				mt.idxMu.Unlock()
-				return 0, err
-			}
-			total++
-		}
-		for _, doc := range st.puts {
-			newID, err := mt.target.Put(doc.Key, doc.Payload, doc.Fields)
-			if err != nil {
-				mt.idxMu.Unlock()
-				return 0, err
-			}
-			doc.ID = newID
-			mt.indexDocLocked(doc)
-			total++
-		}
-		if st.seqInit && st.nextSeq > mt.spec.NextSeq {
-			mt.spec.NextSeq = st.nextSeq
-		}
-		mt.idxMu.Unlock()
+	total, err := c.applyCommitJournal(&j, false)
+	if err != nil {
+		return 0, err
 	}
 
 	c.mu.Lock()
-	err := c.persistLocked()
+	err = c.persistLocked()
 	c.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
 	_ = os.Remove(c.journalPath())
-	return total, err
+	return total, nil
 }
 
 func (tx *TxState) recordUndo(table string, docID uint64, prev *segment.Document, prevSeq uint64) {
@@ -525,14 +627,9 @@ func (mt *managedTable) findConflictWithStageLocked(doc segment.Document, confli
 				return existingID, ck.id, true
 			}
 		}
-		if stage != nil {
-			for sid, sd := range stage.puts {
-				if sid == ignoreID {
-					continue
-				}
-				if skv, sok := compositeKeyValue(ck.cols, sd); sok && skv == kv {
-					return sid, ck.id, true
-				}
+		if stage != nil && stage.uniqueIdx != nil {
+			if sid, sexists := stage.uniqueIdx[ck.id][kv]; sexists && sid != ignoreID {
+				return sid, ck.id, true
 			}
 		}
 	}
@@ -685,13 +782,13 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				}
 				if stagedMode {
 					if existingID >= synthIDBase {
-						delete(stage.puts, existingID)
+						stage.deleteStagedDoc(mt, existingID)
 					} else {
 						stage.deletes[existingID] = true
 					}
 					newID := tx.nextSynthID()
 					cand.ID = newID
-					stage.puts[newID] = cand
+					stage.putDoc(mt, cand)
 					affected++
 					lastID = assignedAutoID
 					if lastID == 0 {
@@ -783,12 +880,12 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				}
 				if stagedMode {
 					if existingID >= synthIDBase {
-						delete(stage.puts, existingID)
+						stage.deleteStagedDoc(mt, existingID)
 					} else {
 						stage.deletes[existingID] = true
 					}
 					newID := tx.nextSynthID()
-					stage.puts[newID] = segment.Document{ID: newID, Key: newKey, Fields: newFields, Payload: newPayload}
+					stage.putDoc(mt, segment.Document{ID: newID, Key: newKey, Fields: newFields, Payload: newPayload})
 					affected++
 					rows = append(rows, map[string]any{"doc_id": newID})
 					continue
@@ -819,7 +916,7 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 		if stagedMode {
 			id := tx.nextSynthID()
 			cand.ID = id
-			stage.puts[id] = cand
+			stage.putDoc(mt, cand)
 			affected++
 			if assignedAutoID > 0 {
 				lastID = assignedAutoID
@@ -961,13 +1058,13 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 
 		if stagedMode {
 			if d.ID >= synthIDBase {
-				delete(stage.puts, d.ID)
+				stage.deleteStagedDoc(mt, d.ID)
 			} else {
 				stage.deletes[d.ID] = true
 			}
 			newID := tx.nextSynthID()
 			updated.ID = newID
-			stage.puts[newID] = updated
+			stage.putDoc(mt, updated)
 			affected++
 			continue
 		}
@@ -1023,7 +1120,7 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 		}
 		if stagedMode {
 			if d.ID >= synthIDBase {
-				delete(stage.puts, d.ID)
+				stage.deleteStagedDoc(mt, d.ID)
 			} else {
 				stage.deletes[d.ID] = true
 			}

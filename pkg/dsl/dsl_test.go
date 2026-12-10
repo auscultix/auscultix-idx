@@ -715,4 +715,92 @@ func TestZ1ToZ8AndSection14Fixes(t *testing.T) {
 	if err != nil || rZ1.Count != 0 {
 		t.Fatalf("Z-1 failed: uncommitted row persisted after reopen: %+v err=%v", rZ1, err)
 	}
+
+	// AS-less alias after aggregate function: COUNT(*) n
+	rCntAlias, err := catReopen.Exec(`SELECT COUNT(*) n FROM al`)
+	if err != nil || rCntAlias.Count != 1 || rCntAlias.Rows[0]["n"] == nil {
+		t.Fatalf("COUNT(*) n AS-less alias failed: %+v err=%v", rCntAlias, err)
+	}
+}
+
+func TestZ9IdempotentCommitJournalRecovery(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.Exec(`
+		CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name STRING, val INTEGER);
+		INSERT INTO items (name, val) VALUES ('a', 1), ('b', 2), ('c', 3);
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate COMMIT crash mid-way:
+	// Journal wants to delete id=1 ('a'), update id=2 ('b'->'b2'), and insert id=4 ('d') & id=5 ('e').
+	// Suppose before crash: id=1 was NOT deleted yet, id=2 was deleted & 'b2' was already put, 'd' was already put, 'e' was NOT put yet!
+	mt := cat.tables["items"]
+	var id1, id2 uint64
+	all, _ := mt.target.AllDocs()
+	for _, d := range all {
+		if d.Fields["id"] == "1" {
+			id1 = d.ID
+		} else if d.Fields["id"] == "2" {
+			id2 = d.ID
+		}
+	}
+	// Apply partial state to disk: delete id2, put 'b2' and 'd', leave id1 intact, omit 'e'
+	_ = mt.target.Delete(id2)
+	_, _ = mt.target.Put("", nil, map[string]string{"id": "2", "name": "b2", "val": "20"})
+	_, _ = mt.target.Put("", nil, map[string]string{"id": "4", "name": "d", "val": "4"})
+
+	jJSON := fmt.Sprintf(`{
+		"entries": [{
+			"table": "items",
+			"deletes": [%d, %d],
+			"puts": [
+				{"fields": {"id": "2", "name": "b2", "val": "20"}},
+				{"fields": {"id": "4", "name": "d", "val": "4"}},
+				{"fields": {"id": "5", "name": "e", "val": "5"}}
+			],
+			"nextSeq": 6
+		}]
+	}`, id1, id2)
+	if err := os.WriteFile(cat.journalPath(), []byte(jJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = cat.Close()
+
+	// Reopen: recoverCommitJournal must roll-forward idempotently without duplicating id=2 or id=4
+	cat2, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatalf("reopen with commit journal failed: %v", err)
+	}
+	res, err := cat2.Exec(`SELECT id, name, val FROM items ORDER BY id ASC`)
+	if err != nil || res.Count != 4 {
+		t.Fatalf("Z-9 expected 4 rows (ids 2,3,4,5), got count=%d rows=%+v err=%v", res.Count, res.Rows, err)
+	}
+	if res.Rows[0]["name"] != "b2" || res.Rows[1]["name"] != "c" || res.Rows[2]["name"] != "d" || res.Rows[3]["name"] != "e" {
+		t.Fatalf("Z-9 unexpected rows after recovery: %+v", res.Rows)
+	}
+	// Running recovery a second time on the same journal must yield the exact same 4 rows (idempotent)
+	if err := os.WriteFile(cat2.journalPath(), []byte(jJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat2.recoverCommitJournal(); err != nil {
+		t.Fatalf("second recovery failed: %v", err)
+	}
+	res2, err := cat2.Exec(`SELECT id, name FROM items ORDER BY id ASC`)
+	if err != nil || res2.Count != 4 {
+		t.Fatalf("Z-9 idempotency failed: count=%d err=%v", res2.Count, err)
+	}
+
+	// Corrupt journal must return error, NOT silently delete & start
+	if err := os.WriteFile(cat2.journalPath(), []byte("{corrupt"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = cat2.Close()
+	if _, err := OpenCatalog(dir); err == nil {
+		t.Fatalf("Z-9 expected error on corrupt commit journal")
+	}
 }

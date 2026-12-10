@@ -949,6 +949,9 @@ func (p *parser) parseSelectItem() (SelectItem, error) {
 				return SelectItem{}, fmt.Errorf("expected alias after AS")
 			}
 			item.Alias = strings.ToLower(al.val)
+		} else if nt, ok := p.peek(); ok && nt.kind == "ident" && strings.ToUpper(nt.val) != "FROM" {
+			p.next()
+			item.Alias = strings.ToLower(nt.val)
 		}
 		if nextUp := p.peekUpper(); nextUp != "," && nextUp != "FROM" {
 			return SelectItem{}, fmt.Errorf("unexpected token %q in SELECT list", nextUp)
@@ -986,6 +989,9 @@ func (p *parser) parseSelectItem() (SelectItem, error) {
 				return SelectItem{}, fmt.Errorf("expected alias after AS")
 			}
 			item.Alias = strings.ToLower(al.val)
+		} else if nt, ok := p.peek(); ok && nt.kind == "ident" && strings.ToUpper(nt.val) != "FROM" {
+			p.next()
+			item.Alias = strings.ToLower(nt.val)
 		}
 		if nextUp := p.peekUpper(); nextUp != "," && nextUp != "FROM" {
 			return SelectItem{}, fmt.Errorf("unexpected token %q in SELECT list", nextUp)
