@@ -804,3 +804,45 @@ func TestZ9IdempotentCommitJournalRecovery(t *testing.T) {
 		t.Fatalf("Z-9 expected error on corrupt commit journal")
 	}
 }
+
+func TestZ10KeylessTableIdenticalRowsRecovery(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.Exec(`
+		CREATE TABLE keyless (tag STRING, msg STRING);
+		INSERT INTO keyless (tag, msg) VALUES ('same', 'dup'), ('same', 'dup'), ('same', 'dup');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	mt := cat.tables["keyless"]
+	// Suppose we are committing 3 more identical ('same', 'dup') rows and crashed after writing 1 of them!
+	_, _ = mt.target.Put("", nil, map[string]string{"tag": "same", "msg": "dup"})
+	jJSON := `{
+		"entries": [{
+			"table": "keyless",
+			"preCount": 3,
+			"puts": [
+				{"fields": {"tag": "same", "msg": "dup"}},
+				{"fields": {"tag": "same", "msg": "dup"}},
+				{"fields": {"tag": "same", "msg": "dup"}}
+			]
+		}]
+	}`
+	if err := os.WriteFile(cat.journalPath(), []byte(jJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = cat.Close()
+
+	cat2, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatalf("Z-10 reopen failed: %v", err)
+	}
+	defer cat2.Close()
+	res, err := cat2.Exec(`SELECT tag, msg FROM keyless`)
+	if err != nil || res.Count != 6 {
+		t.Fatalf("Z-10 expected 6 identical rows after recovery, got count=%d err=%v", res.Count, err)
+	}
+}

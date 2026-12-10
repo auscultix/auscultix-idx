@@ -200,10 +200,11 @@ func (c *Catalog) releaseWriteLock(tx *TxState) {
 }
 
 type commitJournalEntry struct {
-	Table   string             `json:"table"`
-	Deletes []uint64           `json:"deletes,omitempty"`
-	Puts    []segment.Document `json:"puts,omitempty"`
-	NextSeq uint64             `json:"nextSeq,omitempty"`
+	Table    string             `json:"table"`
+	Deletes  []uint64           `json:"deletes,omitempty"`
+	Puts     []segment.Document `json:"puts,omitempty"`
+	NextSeq  uint64             `json:"nextSeq,omitempty"`
+	PreCount int                `json:"preCount,omitempty"`
 }
 
 type commitJournal struct {
@@ -262,33 +263,28 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 			}
 		}
 
-		// When recovering without PK/UK constraints, track existing doc signatures so we never duplicate rows.
-		var existingSigs map[string]int
 		hasConstraints := len(mt.constraintListLocked()) > 0
+		skipPuts := 0
 		if recovering && !hasConstraints && len(ent.Puts) > 0 {
 			existingDocs, err := mt.target.AllDocs()
 			if err != nil {
 				mt.idxMu.Unlock()
 				return total, err
 			}
-			existingSigs = make(map[string]int, len(existingDocs))
-			for _, ed := range existingDocs {
-				existingSigs[docContentSignature(ed)]++
+			alreadyPut := len(existingDocs) - (ent.PreCount - len(ent.Deletes))
+			if alreadyPut > 0 {
+				skipPuts = alreadyPut
 			}
 		}
 
-		for _, doc := range ent.Puts {
+		for idx, doc := range ent.Puts {
 			if recovering {
 				if hasConstraints {
 					if _, _, conflict := mt.findConflictLocked(doc, nil); conflict {
 						continue
 					}
-				} else if existingSigs != nil {
-					sig := docContentSignature(doc)
-					if existingSigs[sig] > 0 {
-						existingSigs[sig]--
-						continue
-					}
+				} else if idx < skipPuts {
+					continue
 				}
 			}
 			newID, err := mt.target.Put(doc.Key, doc.Payload, doc.Fields)
@@ -360,6 +356,14 @@ func (c *Catalog) commitTx(tx *TxState) (int, error) {
 	for _, tbl := range tblNames {
 		st := staged[tbl]
 		ent := commitJournalEntry{Table: tbl}
+		c.mu.RLock()
+		mt, ok := c.tables[tbl]
+		c.mu.RUnlock()
+		if ok && len(mt.constraintListLocked()) == 0 {
+			if existing, err := mt.target.AllDocs(); err == nil {
+				ent.PreCount = len(existing)
+			}
+		}
 		if st.seqInit {
 			ent.NextSeq = st.nextSeq
 		}
