@@ -249,7 +249,10 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 		case *BackupStmt:
 			res, execErr = c.execBackup(s)
 		case *SelectStmt:
-			if s.Join != nil {
+			if err := c.resolveSubqueries(s.Where, tx); err != nil {
+				return nil, err
+			}
+			if len(s.Joins) > 0 || s.Join != nil {
 				res, execErr = c.execSelectWithJoin(s)
 			} else {
 				res, execErr = c.execOnTableTx(s.Table, s, tx)
@@ -257,8 +260,14 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 		case *InsertStmt:
 			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		case *UpdateStmt:
+			if err := c.resolveSubqueries(s.Where, tx); err != nil {
+				return nil, err
+			}
 			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		case *DeleteStmt:
+			if err := c.resolveSubqueries(s.Where, tx); err != nil {
+				return nil, err
+			}
 			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		case *SimpleStmt:
 			res, execErr = c.execOnTableTx(s.Table, s, tx)
@@ -380,6 +389,13 @@ func validateUpdateSchema(cols []ColumnDef, s *UpdateStmt) error {
 		colTypes[strings.ToLower(col.Name)] = strings.ToUpper(col.Type)
 	}
 	for k, v := range s.Sets {
+		if s.SetExprs != nil {
+			if ex, hasEx := s.SetExprs[k]; hasEx {
+				if _, isLit := ex.(*scalarLit); !isLit {
+					continue
+				}
+			}
+		}
 		if typ, ok := colTypes[strings.ToLower(k)]; ok {
 			if err := validateColumnValue(k, typ, v); err != nil {
 				return err
@@ -444,23 +460,59 @@ func (c *Catalog) execAlterTable(s *AlterTableStmt) (*Result, error) {
 	}, nil
 }
 
+func (c *Catalog) resolveSubqueries(ex Expr, tx *TxState) error {
+	if ex == nil {
+		return nil
+	}
+	switch e := ex.(type) {
+	case *BinaryExpr:
+		if err := c.resolveSubqueries(e.Left, tx); err != nil {
+			return err
+		}
+		return c.resolveSubqueries(e.Right, tx)
+	case *NotExpr:
+		return c.resolveSubqueries(e.Inner, tx)
+	case *InExpr:
+		if e.Subquery != nil {
+			var subRes *Result
+			var err error
+			if len(e.Subquery.Joins) > 0 || e.Subquery.Join != nil {
+				subRes, err = c.execSelectWithJoin(e.Subquery)
+			} else {
+				subRes, err = c.execOnTableTx(e.Subquery.Table, e.Subquery, tx)
+			}
+			if err != nil {
+				return err
+			}
+			vals := make([]string, 0, len(subRes.Rows))
+			for _, r := range subRes.Rows {
+				for _, v := range r {
+					if v != nil {
+						vals = append(vals, fmt.Sprint(v))
+					}
+					break
+				}
+			}
+			e.Vals = vals
+			e.Subquery = nil
+		}
+	}
+	return nil
+}
+
 func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
+	joins := s.Joins
+	if len(joins) == 0 && s.Join != nil {
+		joins = []*JoinClause{s.Join}
+	}
 	c.mu.RLock()
 	leftMT, okL := c.tables[strings.ToLower(s.Table)]
-	rightMT, okR := c.tables[strings.ToLower(s.Join.Table)]
 	c.mu.RUnlock()
 	if !okL {
 		return nil, fmt.Errorf("table %q does not exist", s.Table)
 	}
-	if !okR {
-		return nil, fmt.Errorf("table %q does not exist", s.Join.Table)
-	}
 
 	leftDocs, err := leftMT.target.AllDocs()
-	if err != nil {
-		return nil, err
-	}
-	rightDocs, err := rightMT.target.AllDocs()
 	if err != nil {
 		return nil, err
 	}
@@ -469,9 +521,25 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 	if leftAlias == "" {
 		leftAlias = strings.ToLower(s.Table)
 	}
-	rightAlias := s.Join.Alias
-	if rightAlias == "" {
-		rightAlias = strings.ToLower(s.Join.Table)
+
+	// Build initial joined documents from the left table with alias-prefixed fields
+	joined := make([]segment.Document, len(leftDocs))
+	for i, ld := range leftDocs {
+		fields := make(map[string]string, len(ld.Fields)*2+4)
+		for k, v := range ld.Fields {
+			kl := strings.ToLower(k)
+			fields[kl] = v
+			fields[leftAlias+"."+kl] = v
+		}
+		if ld.Key != "" {
+			fields["key"] = ld.Key
+			fields[leftAlias+".key"] = ld.Key
+		}
+		if len(ld.Payload) > 0 {
+			fields["payload"] = string(ld.Payload)
+			fields[leftAlias+".payload"] = string(ld.Payload)
+		}
+		joined[i] = segment.Document{ID: ld.ID, Key: ld.Key, Fields: fields, Payload: ld.Payload}
 	}
 
 	stripPrefix := func(col, alias, tbl string) string {
@@ -488,31 +556,10 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 		return col
 	}
 
-	leftKey := stripPrefix(s.Join.LeftCol, leftAlias, s.Table)
-	rightKey := stripPrefix(s.Join.RightCol, rightAlias, s.Join.Table)
-
-	rightIdx := make(map[string][]segment.Document, len(rightDocs))
-	for _, rd := range rightDocs {
-		val := docFieldStr(rd, rightKey)
-		if val != "" {
-			rightIdx[val] = append(rightIdx[val], rd)
-		}
-	}
-
-	mergeDoc := func(ld segment.Document, rd *segment.Document) segment.Document {
-		fields := make(map[string]string, len(ld.Fields)*2+8)
+	mergeNext := func(ld segment.Document, rd *segment.Document, rightAlias string) segment.Document {
+		fields := make(map[string]string, len(ld.Fields)+16)
 		for k, v := range ld.Fields {
-			kl := strings.ToLower(k)
-			fields[kl] = v
-			fields[leftAlias+"."+kl] = v
-		}
-		if ld.Key != "" {
-			fields["key"] = ld.Key
-			fields[leftAlias+".key"] = ld.Key
-		}
-		if len(ld.Payload) > 0 {
-			fields["payload"] = string(ld.Payload)
-			fields[leftAlias+".payload"] = string(ld.Payload)
+			fields[k] = v
 		}
 		if rd != nil {
 			for k, v := range rd.Fields {
@@ -529,33 +576,113 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 				fields[rightAlias+".payload"] = string(rd.Payload)
 			}
 		}
-		return segment.Document{
-			ID:      ld.ID,
-			Key:     ld.Key,
-			Fields:  fields,
-			Payload: ld.Payload,
+		return segment.Document{ID: ld.ID, Key: ld.Key, Fields: fields, Payload: ld.Payload}
+	}
+
+	for _, jc := range joins {
+		c.mu.RLock()
+		rightMT, okR := c.tables[strings.ToLower(jc.Table)]
+		c.mu.RUnlock()
+		if !okR {
+			return nil, fmt.Errorf("table %q does not exist", jc.Table)
 		}
+		rightDocs, err := rightMT.target.AllDocs()
+		if err != nil {
+			return nil, err
+		}
+		rightAlias := jc.Alias
+		if rightAlias == "" {
+			rightAlias = strings.ToLower(jc.Table)
+		}
+
+		// Determine if we can hash-index on one of the equality columns belonging to rightAlias
+		var rightKey, leftKey string
+		if jc.LeftCol != "" && jc.RightCol != "" {
+			if strings.HasPrefix(jc.RightCol, rightAlias+".") || strings.HasPrefix(jc.RightCol, strings.ToLower(jc.Table)+".") {
+				rightKey = stripPrefix(jc.RightCol, rightAlias, jc.Table)
+				leftKey = jc.LeftCol
+			} else if strings.HasPrefix(jc.LeftCol, rightAlias+".") || strings.HasPrefix(jc.LeftCol, strings.ToLower(jc.Table)+".") {
+				rightKey = stripPrefix(jc.LeftCol, rightAlias, jc.Table)
+				leftKey = jc.RightCol
+			} else {
+				leftKey = jc.LeftCol
+				rightKey = stripPrefix(jc.RightCol, rightAlias, jc.Table)
+			}
+		}
+
+		var rightIdx map[string][]segment.Document
+		if rightKey != "" {
+			rightIdx = make(map[string][]segment.Document, len(rightDocs))
+			for _, rd := range rightDocs {
+				val := docFieldStr(rd, rightKey)
+				if val != "" {
+					rightIdx[val] = append(rightIdx[val], rd)
+				}
+			}
+		}
+
+		var nextJoined []segment.Document
+		for _, ld := range joined {
+			var candidates []segment.Document
+			if rightIdx != nil {
+				kVal := docFieldStr(ld, leftKey)
+				candidates = rightIdx[kVal]
+			} else {
+				candidates = rightDocs
+			}
+			hitCount := 0
+			for i := range candidates {
+				md := mergeNext(ld, &candidates[i], rightAlias)
+				if jc.On == nil || evalExpr(md, jc.On) {
+					nextJoined = append(nextJoined, md)
+					hitCount++
+				}
+			}
+			if hitCount == 0 && jc.Type == "LEFT" {
+				nextJoined = append(nextJoined, mergeNext(ld, nil, rightAlias))
+			}
+		}
+		joined = nextJoined
 	}
 
 	var matched []segment.Document
-	for _, ld := range leftDocs {
-		kVal := docFieldStr(ld, leftKey)
-		rList := rightIdx[kVal]
-		if len(rList) == 0 {
-			if s.Join.Type == "LEFT" {
-				md := mergeDoc(ld, nil)
-				if s.Where == nil || evalExpr(md, s.Where) {
-					matched = append(matched, md)
-				}
-			}
-			continue
+	for _, md := range joined {
+		if s.Where == nil || evalExpr(md, s.Where) {
+			matched = append(matched, md)
 		}
-		for i := range rList {
-			md := mergeDoc(ld, &rList[i])
-			if s.Where == nil || evalExpr(md, s.Where) {
-				matched = append(matched, md)
+	}
+
+	hasAgg := len(s.GroupBy) > 0
+	for _, it := range s.Items {
+		if it.Func != "" {
+			hasAgg = true
+			break
+		}
+	}
+	if hasAgg {
+		rows := aggregateDocs(matched, s)
+		if s.Offset > 0 {
+			if s.Offset >= len(rows) {
+				rows = nil
+			} else {
+				rows = rows[s.Offset:]
 			}
 		}
+		return &Result{Command: "SELECT", Count: len(rows), Rows: rows}, nil
+	}
+
+	if len(s.OrderBy) > 0 {
+		sortDocs(matched, s.OrderBy)
+	}
+	if s.Offset > 0 {
+		if s.Offset >= len(matched) {
+			matched = nil
+		} else {
+			matched = matched[s.Offset:]
+		}
+	}
+	if s.Limit > 0 && len(matched) > s.Limit {
+		matched = matched[:s.Limit]
 	}
 
 	rows := make([]map[string]any, 0, len(matched))
@@ -571,21 +698,23 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 				if outKey == "" {
 					outKey = it.Col
 				}
-				row[outKey] = docFieldStr(d, it.Col)
+				if it.Expr != nil {
+					v, isNull := it.Expr.Eval(d)
+					if isNull {
+						row[outKey] = nil
+					} else {
+						row[outKey] = v
+					}
+					continue
+				}
+				if v, ok := docField(d, it.Col); ok {
+					row[outKey] = v
+				} else {
+					row[outKey] = nil
+				}
 			}
 		}
 		rows = append(rows, row)
-	}
-
-	if s.Offset > 0 {
-		if s.Offset >= len(rows) {
-			rows = nil
-		} else {
-			rows = rows[s.Offset:]
-		}
-	}
-	if s.Limit > 0 && len(rows) > s.Limit {
-		rows = rows[:s.Limit]
 	}
 	return &Result{
 		Command: "SELECT",

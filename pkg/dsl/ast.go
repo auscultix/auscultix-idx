@@ -52,7 +52,7 @@ func lex(s string) ([]token, error) {
 		}
 		if i+1 < len(s) {
 			two := s[i : i+2]
-			if two == "<=" || two == ">=" || two == "!=" || two == "<>" {
+			if two == "<=" || two == ">=" || two == "!=" || two == "<>" || two == "||" {
 				out = append(out, token{kind: "sym", val: two})
 				i += 2
 				continue
@@ -72,8 +72,14 @@ func lex(s string) ([]token, error) {
 			out = append(out, token{kind: "param", val: s[start:i]})
 			continue
 		}
-		if strings.ContainsRune("(),=*;<>.", rune(ch)) {
+		if strings.ContainsRune("(),=*;<>.", rune(ch)) || ch == '+' || ch == '/' || ch == '%' {
 			out = append(out, token{kind: "sym", val: string(ch)})
+			i++
+			continue
+		}
+		isBinaryMinus := len(out) > 0 && (out[len(out)-1].kind == "ident" || out[len(out)-1].kind == "num" || out[len(out)-1].val == ")")
+		if ch == '-' && (isBinaryMinus || i+1 >= len(s) || s[i+1] < '0' || s[i+1] > '9') {
+			out = append(out, token{kind: "sym", val: "-"})
 			i++
 			continue
 		}
@@ -106,14 +112,17 @@ func lex(s string) ([]token, error) {
 }
 
 type SelectItem struct {
-	Func  string // "", COUNT, SUM, AVG, MIN, MAX
-	Col   string // *, key, payload, doc_id, or field name
-	Alias string
+	Func     string // "", COUNT, SUM, AVG, MIN, MAX
+	Distinct bool
+	Col      string // *, key, payload, doc_id, or field name
+	Alias    string
+	Expr     ScalarExpr
 }
 
 type OrderItem struct {
-	Col  string
-	Desc bool
+	Col    string
+	Desc   bool
+	NoCase bool
 }
 
 type Expr interface {
@@ -135,17 +144,19 @@ type NotExpr struct {
 func (*NotExpr) isExpr() {}
 
 type CompareExpr struct {
-	Col string
-	Op  string // =, !=, <, <=, >, >=, LIKE, CONTAINS, MATCH
-	Val string
+	Col    string
+	Op     string // =, !=, <, <=, >, >=, LIKE, CONTAINS, MATCH
+	Val    string
+	ValCol string // non-empty when RHS is a column reference (e.g. t.fingerprint = f.fingerprint)
 }
 
 func (*CompareExpr) isExpr() {}
 
 type InExpr struct {
-	Col    string
-	Negate bool
-	Vals   []string
+	Col      string
+	Negate   bool
+	Vals     []string
+	Subquery *SelectStmt
 }
 
 func (*InExpr) isExpr() {}
@@ -172,6 +183,7 @@ type JoinClause struct {
 	Alias    string
 	LeftCol  string
 	RightCol string
+	On       Expr
 }
 
 type SelectStmt struct {
@@ -180,6 +192,7 @@ type SelectStmt struct {
 	Table    string
 	Alias    string
 	Join     *JoinClause
+	Joins    []*JoinClause
 	Where    Expr
 	GroupBy  []string
 	Having   Expr
@@ -205,9 +218,10 @@ type InsertStmt struct {
 }
 
 type UpdateStmt struct {
-	Table string
-	Sets  map[string]string
-	Where Expr
+	Table    string
+	Sets     map[string]string
+	SetExprs map[string]ScalarExpr
+	Where    Expr
 }
 
 type DeleteStmt struct {
@@ -756,7 +770,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		p.next()
 	}
 
-	if p.peekUpper() == "INNER" || p.peekUpper() == "LEFT" || p.peekUpper() == "JOIN" {
+	for p.peekUpper() == "INNER" || p.peekUpper() == "LEFT" || p.peekUpper() == "JOIN" {
 		joinType := "INNER"
 		if p.matchUpper("LEFT") {
 			joinType = "LEFT"
@@ -786,20 +800,16 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		if !p.matchUpper("ON") {
 			return nil, fmt.Errorf("expected ON in JOIN clause")
 		}
-		lCol, err := p.parseQualifiedIdent()
+		onExpr, err := p.parseOr()
 		if err != nil {
 			return nil, err
 		}
-		if err := p.expectSym("="); err != nil {
-			return nil, err
+		jc.On = onExpr
+		jc.LeftCol, jc.RightCol = firstJoinCols(onExpr)
+		st.Joins = append(st.Joins, jc)
+		if st.Join == nil {
+			st.Join = jc
 		}
-		rCol, err := p.parseQualifiedIdent()
-		if err != nil {
-			return nil, err
-		}
-		jc.LeftCol = lCol
-		jc.RightCol = rCol
-		st.Join = jc
 	}
 
 	if p.matchUpper("WHERE") {
@@ -844,14 +854,27 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			if p.matchUpper(",") {
 				continue
 			}
-			colTok, _ := p.next()
+			colTok, err := p.parseQualifiedIdent()
+			if err != nil {
+				return nil, err
+			}
+			noCase := false
+			if p.matchUpper("COLLATE") {
+				cTok, ok := p.next()
+				if !ok {
+					return nil, fmt.Errorf("expected collation name after COLLATE")
+				}
+				if strings.EqualFold(cTok.val, "NOCASE") {
+					noCase = true
+				}
+			}
 			desc := false
 			if p.matchUpper("DESC") {
 				desc = true
 			} else {
 				p.matchUpper("ASC")
 			}
-			st.OrderBy = append(st.OrderBy, OrderItem{Col: strings.ToLower(colTok.val), Desc: desc})
+			st.OrderBy = append(st.OrderBy, OrderItem{Col: colTok, Desc: desc, NoCase: noCase})
 		}
 	}
 	if p.matchUpper("LIMIT") {
@@ -891,39 +914,89 @@ func (p *parser) parseQualifiedIdent() (string, error) {
 	return ident, nil
 }
 
+func firstJoinCols(ex Expr) (string, string) {
+	switch e := ex.(type) {
+	case *CompareExpr:
+		if e.Op == "=" && e.ValCol != "" {
+			return e.Col, e.ValCol
+		}
+	case *BinaryExpr:
+		if e.Op == "AND" {
+			if l, r := firstJoinCols(e.Left); l != "" {
+				return l, r
+			}
+			return firstJoinCols(e.Right)
+		}
+	}
+	return "", ""
+}
+
 func (p *parser) parseSelectItem() (SelectItem, error) {
-	t, ok := p.next()
+	t, ok := p.peek()
 	if !ok {
 		return SelectItem{}, fmt.Errorf("unexpected EOF in select list")
 	}
-	if t.kind == "sym" && t.val != "*" {
-		return SelectItem{}, fmt.Errorf("unexpected symbol %q in SELECT list", t.val)
-	}
-	colName := strings.ToLower(t.val)
-	if p.peekUpper() == "." {
+	if t.val == "*" {
 		p.next()
-		cTok, ok := p.next()
-		if !ok || cTok.kind == "sym" {
-			return SelectItem{}, fmt.Errorf("expected column name after '.'")
+		item := SelectItem{Col: "*"}
+		if p.matchUpper("AS") {
+			al, ok := p.next()
+			if !ok || al.kind == "sym" {
+				return SelectItem{}, fmt.Errorf("expected alias after AS")
+			}
+			item.Alias = strings.ToLower(al.val)
 		}
-		colName = colName + "." + strings.ToLower(cTok.val)
+		if nextUp := p.peekUpper(); nextUp != "," && nextUp != "FROM" {
+			return SelectItem{}, fmt.Errorf("unexpected token %q in SELECT list", nextUp)
+		}
+		return item, nil
 	}
-	item := SelectItem{Col: colName}
 	upper := strings.ToUpper(t.val)
-	if p.peekUpper() == "(" {
-		if upper != "COUNT" && upper != "SUM" && upper != "AVG" && upper != "MIN" && upper != "MAX" {
-			return SelectItem{}, fmt.Errorf("unsupported SQL function %q", upper)
-		}
+	if (upper == "COUNT" || upper == "SUM" || upper == "AVG" || upper == "MIN" || upper == "MAX") && p.pos+1 < len(p.toks) && p.toks[p.pos+1].val == "(" {
+		p.next() // func
 		p.next() // (
+		distinct := false
+		if upper == "COUNT" && p.matchUpper("DISTINCT") {
+			distinct = true
+		}
 		argTok, ok := p.next()
 		if !ok {
 			return SelectItem{}, fmt.Errorf("expected column inside %s(...)", upper)
 		}
+		col := strings.ToLower(argTok.val)
+		if p.peekUpper() == "." {
+			p.next()
+			ct, ok := p.next()
+			if !ok || ct.kind == "sym" {
+				return SelectItem{}, fmt.Errorf("expected column name after '.'")
+			}
+			col = col + "." + strings.ToLower(ct.val)
+		}
 		if err := p.expectSym(")"); err != nil {
 			return SelectItem{}, err
 		}
-		item.Func = upper
-		item.Col = strings.ToLower(argTok.val)
+		item := SelectItem{Func: upper, Distinct: distinct, Col: col}
+		if p.matchUpper("AS") {
+			al, ok := p.next()
+			if !ok || al.kind == "sym" {
+				return SelectItem{}, fmt.Errorf("expected alias after AS")
+			}
+			item.Alias = strings.ToLower(al.val)
+		}
+		if nextUp := p.peekUpper(); nextUp != "," && nextUp != "FROM" {
+			return SelectItem{}, fmt.Errorf("unexpected token %q in SELECT list", nextUp)
+		}
+		return item, nil
+	}
+
+	ex, err := p.parseScalarExpr()
+	if err != nil {
+		return SelectItem{}, err
+	}
+	item := SelectItem{Col: ex.DefaultName(), Expr: ex}
+	if sc, ok := ex.(*scalarCol); ok {
+		item.Col = sc.col
+		item.Expr = nil
 	}
 	if p.matchUpper("AS") {
 		al, ok := p.next()
@@ -1123,7 +1196,7 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 	if !p.matchUpper("SET") {
 		return nil, fmt.Errorf("expected SET")
 	}
-	st := &UpdateStmt{Table: tbl.val, Sets: map[string]string{}}
+	st := &UpdateStmt{Table: tbl.val, Sets: map[string]string{}, SetExprs: map[string]ScalarExpr{}}
 	for p.pos < len(p.toks) && p.peekUpper() != "WHERE" && p.peekUpper() != ";" {
 		if p.matchUpper(",") {
 			continue
@@ -1135,11 +1208,21 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 		if err := p.expectSym("="); err != nil {
 			return nil, err
 		}
-		val, ok := p.next()
-		if !ok {
-			return nil, fmt.Errorf("expected value in SET")
+		ex, err := p.parseScalarExpr()
+		if err != nil {
+			return nil, err
 		}
-		st.Sets[strings.ToLower(col.val)] = val.val
+		colLow := strings.ToLower(col.val)
+		st.SetExprs[colLow] = ex
+		if lit, ok := ex.(*scalarLit); ok {
+			if lit.isNull {
+				st.Sets[colLow] = "NULL"
+			} else {
+				st.Sets[colLow] = lit.val
+			}
+		} else {
+			st.Sets[colLow] = ex.DefaultName()
+		}
 	}
 	if p.matchUpper("WHERE") {
 		ex, err := p.parseOr()
@@ -1221,11 +1304,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 		}
 		return ex, nil
 	}
-	colTok, ok := p.next()
-	if !ok {
-		return nil, fmt.Errorf("unexpected EOF in WHERE")
+	col, err := p.parseQualifiedIdent()
+	if err != nil {
+		return nil, err
 	}
-	col := strings.ToLower(colTok.val)
 	if p.peekUpper() == "(" {
 		// e.g. COUNT(*) in HAVING
 		p.next()
@@ -1248,6 +1330,16 @@ func (p *parser) parsePrimary() (Expr, error) {
 		p.next()
 		if err := p.expectSym("("); err != nil {
 			return nil, err
+		}
+		if p.peekUpper() == "SELECT" {
+			sub, err := p.parseSelect()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectSym(")"); err != nil {
+				return nil, err
+			}
+			return &InExpr{Col: col, Negate: neg, Subquery: sub}, nil
 		}
 		var vals []string
 		for p.pos < len(p.toks) && p.peekUpper() != ")" {
@@ -1283,7 +1375,16 @@ func (p *parser) parsePrimary() (Expr, error) {
 	if !ok {
 		return nil, fmt.Errorf("expected value after %q", opTok.val)
 	}
-	cmp := &CompareExpr{Col: col, Op: strings.ToUpper(opTok.val), Val: valTok.val}
+	var valCol string
+	if valTok.kind == "ident" && p.peekUpper() == "." {
+		p.next()
+		cTok, ok := p.next()
+		if !ok || cTok.kind == "sym" {
+			return nil, fmt.Errorf("expected column name after '.'")
+		}
+		valCol = strings.ToLower(valTok.val) + "." + strings.ToLower(cTok.val)
+	}
+	cmp := &CompareExpr{Col: col, Op: strings.ToUpper(opTok.val), Val: valTok.val, ValCol: valCol}
 	if neg {
 		return &NotExpr{Inner: cmp}, nil
 	}

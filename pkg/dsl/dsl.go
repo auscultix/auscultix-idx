@@ -529,19 +529,27 @@ func evalExpr(d segment.Document, ex Expr) bool {
 		if !ok {
 			return false
 		}
+		rhsVal := e.Val
+		if e.ValCol != "" {
+			rv, ok2 := docField(d, e.ValCol)
+			if !ok2 {
+				return false
+			}
+			rhsVal = rv
+		}
 		switch e.Op {
 		case "=":
-			return val == e.Val
+			return val == rhsVal
 		case "!=", "<>":
-			return val != e.Val
+			return val != rhsVal
 		case "<":
-			return compareValues(val, e.Val) < 0
+			return compareValues(val, rhsVal) < 0
 		case "<=":
-			return compareValues(val, e.Val) <= 0
+			return compareValues(val, rhsVal) <= 0
 		case ">":
-			return compareValues(val, e.Val) > 0
+			return compareValues(val, rhsVal) > 0
 		case ">=":
-			return compareValues(val, e.Val) >= 0
+			return compareValues(val, rhsVal) >= 0
 		case "LIKE":
 			return matchLike(strings.ToLower(val), strings.ToLower(e.Val))
 		case "CONTAINS":
@@ -624,6 +632,10 @@ func sortDocs(docs []segment.Document, order []OrderItem) {
 		for _, o := range order {
 			va, _ := docField(docs[i], o.Col)
 			vb, _ := docField(docs[j], o.Col)
+			if o.NoCase {
+				va = strings.ToLower(va)
+				vb = strings.ToLower(vb)
+			}
 			cmp := compareValues(va, vb)
 			if cmp != 0 {
 				if o.Desc {
@@ -678,6 +690,15 @@ func projectDoc(d *segment.Document, items []SelectItem, colTypes map[string]str
 		name := it.Alias
 		if name == "" {
 			name = it.Col
+		}
+		if it.Expr != nil {
+			v, isNull := it.Expr.Eval(*d)
+			if isNull {
+				row[name] = nil
+			} else {
+				row[name] = v
+			}
+			continue
 		}
 		v, ok := docField(*d, it.Col)
 		if !ok {
@@ -739,7 +760,7 @@ func aggregateDocs(docs []segment.Document, s *SelectStmt) []map[string]any {
 				row[outKey] = g.keyVals[it.Col]
 				continue
 			}
-			row[outKey] = computeAgg(it.Func, it.Col, g.docs)
+			row[outKey] = computeAgg(it.Func, it.Col, it.Distinct, g.docs)
 		}
 		if s.Having != nil && !evalGroupHaving(row, s.Having) {
 			continue
@@ -752,6 +773,10 @@ func aggregateDocs(docs []segment.Document, s *SelectStmt) []map[string]any {
 			for _, o := range s.OrderBy {
 				va := fmt.Sprint(rows[i][o.Col])
 				vb := fmt.Sprint(rows[j][o.Col])
+				if o.NoCase {
+					va = strings.ToLower(va)
+					vb = strings.ToLower(vb)
+				}
 				cmp := compareValues(va, vb)
 				if cmp != 0 {
 					if o.Desc {
@@ -769,11 +794,20 @@ func aggregateDocs(docs []segment.Document, s *SelectStmt) []map[string]any {
 	return rows
 }
 
-func computeAgg(fn, col string, docs []segment.Document) any {
+func computeAgg(fn, col string, distinct bool, docs []segment.Document) any {
 	switch fn {
 	case "COUNT":
 		if col == "*" {
 			return len(docs)
+		}
+		if distinct {
+			seen := map[string]bool{}
+			for _, d := range docs {
+				if v, ok := docField(d, col); ok {
+					seen[v] = true
+				}
+			}
+			return len(seen)
 		}
 		cnt := 0
 		for _, d := range docs {

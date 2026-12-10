@@ -531,13 +531,28 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 		newPayload := d.Payload
 		newKey := d.Key
 		for k, v := range s.Sets {
+			isNull := false
+			if s.SetExprs != nil && s.SetExprs[k] != nil {
+				v, isNull = s.SetExprs[k].Eval(d)
+				if !isNull {
+					for _, col := range mt.spec.Columns {
+						if strings.EqualFold(col.Name, k) {
+							if err := validateColumnValue(k, col.Type, v); err != nil {
+								mt.indexDocLocked(prev)
+								return nil, err
+							}
+							break
+						}
+					}
+				}
+			}
 			switch k {
 			case "key":
 				newKey = v
 			case "payload":
 				newPayload = []byte(v)
 			default:
-				if strings.EqualFold(v, "NULL") {
+				if isNull || strings.EqualFold(v, "NULL") {
 					delete(newFields, k)
 				} else {
 					newFields[k] = v

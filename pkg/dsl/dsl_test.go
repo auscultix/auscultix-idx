@@ -403,8 +403,8 @@ func TestMigrationP0FixesAndFeatures(t *testing.T) {
 	}
 
 	// X-6: Unsupported syntax/function returns error
-	if _, err := cat.Exec(`SELECT COALESCE(version, '') FROM projects`); err == nil {
-		t.Fatalf("X-6 failed: expected error on unsupported COALESCE function")
+	if _, err := cat.Exec(`SELECT UNKNOWN_FUNC(version) FROM projects`); err == nil {
+		t.Fatalf("X-6 failed: expected error on unsupported UNKNOWN_FUNC function")
 	}
 
 	// P0-4: Composite PK + INSERT OR IGNORE + ON CONFLICT DO UPDATE
@@ -479,5 +479,83 @@ func TestMigrationP0FixesAndFeatures(t *testing.T) {
 	resUpdatedExcl, err := cat.Exec(`SELECT status FROM sast_triage WHERE fingerprint = 'fp-abc'`)
 	if err != nil || resUpdatedExcl.Rows[0]["status"] != "VERIFIED" {
 		t.Fatalf("Y-2 failed: expected status=VERIFIED from excluded.status, got %+v", resUpdatedExcl)
+	}
+}
+
+func TestP1MigrationFeatures(t *testing.T) {
+	cat, err := OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+
+	_, err = cat.Exec(`
+		CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name STRING, version STRING, hits INTEGER);
+		CREATE TABLE sast_findings (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, fingerprint STRING, sev STRING);
+		CREATE TABLE sast_triage (project_id INTEGER, fingerprint STRING, status STRING, PRIMARY KEY (project_id, fingerprint));
+		INSERT INTO projects (name, version, hits) VALUES ('beta', NULL, 1), ('Alpha', '2.0', 5);
+		INSERT INTO sast_findings (project_id, fingerprint, sev) VALUES (1, 'fp1', 'HIGH'), (1, 'fp2', 'LOW');
+		INSERT INTO sast_triage (project_id, fingerprint, status) VALUES (1, 'fp1', 'CONFIRMED'), (2, 'fp1', 'IGNORED');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-1: COALESCE, CASE WHEN, LOWER, SUBSTR, ||, arithmetic + P1-5: COLLATE NOCASE
+	resExpr, err := cat.Exec(`
+		SELECT
+			LOWER(name) AS lname,
+			COALESCE(version, 'none') AS ver,
+			SUBSTR(name, 1, 3) AS prefix,
+			name || '@' || COALESCE(version, '0') AS label,
+			CASE WHEN hits >= 5 THEN 'hot' ELSE 'cold' END AS tier
+		FROM projects
+		ORDER BY name COLLATE NOCASE ASC
+	`)
+	if err != nil || resExpr.Count != 2 {
+		t.Fatalf("P1-1/P1-5 scalar & COLLATE NOCASE failed: %+v err=%v", resExpr, err)
+	}
+	if resExpr.Rows[0]["lname"] != "alpha" || resExpr.Rows[0]["tier"] != "hot" {
+		t.Fatalf("unexpected row 0: %+v", resExpr.Rows[0])
+	}
+	if resExpr.Rows[1]["ver"] != "none" || resExpr.Rows[1]["prefix"] != "bet" || resExpr.Rows[1]["label"] != "beta@0" || resExpr.Rows[1]["tier"] != "cold" {
+		t.Fatalf("unexpected row 1: %+v", resExpr.Rows[1])
+	}
+
+	// P1-4: UPDATE ... SET col = expr
+	if _, err := cat.Exec(`UPDATE projects SET hits = hits + 1 WHERE id = 1`); err != nil {
+		t.Fatalf("P1-4 UPDATE expr failed: %v", err)
+	}
+	resHits, err := cat.Exec(`SELECT hits FROM projects WHERE id = 1`)
+	if err != nil || fmt.Sprint(resHits.Rows[0]["hits"]) != "2" {
+		t.Fatalf("P1-4 expected hits=2, got %+v err=%v", resHits, err)
+	}
+
+	// P1-2: LEFT JOIN with multi-condition ON (t.project_id = ? AND t.fingerprint = f.fingerprint)
+	resJoin, err := cat.ExecParams(
+		`SELECT f.fingerprint, COALESCE(t.status, 'UNREVIEWED') AS status
+		 FROM sast_findings f
+		 LEFT JOIN sast_triage t ON t.project_id = ? AND t.fingerprint = f.fingerprint
+		 WHERE f.project_id = ?
+		 ORDER BY f.fingerprint ASC`,
+		1, 1,
+	)
+	if err != nil || resJoin.Count != 2 {
+		t.Fatalf("P1-2 multi-cond LEFT JOIN failed: %+v err=%v", resJoin, err)
+	}
+	if resJoin.Rows[0]["status"] != "CONFIRMED" || resJoin.Rows[1]["status"] != "UNREVIEWED" {
+		t.Fatalf("P1-2 unexpected join statuses: %+v", resJoin.Rows)
+	}
+
+	// P1-3: IN (SELECT ...) subquery
+	resSub, err := cat.Exec(`SELECT name FROM projects WHERE id IN (SELECT project_id FROM sast_triage WHERE status = 'IGNORED')`)
+	if err != nil || resSub.Count != 1 || resSub.Rows[0]["name"] != "Alpha" {
+		t.Fatalf("P1-3 subquery failed: %+v err=%v", resSub, err)
+	}
+
+	// P1-5: COUNT(DISTINCT status)
+	resDist, err := cat.Exec(`SELECT COUNT(DISTINCT status) AS cnt FROM sast_triage`)
+	if err != nil || fmt.Sprint(resDist.Rows[0]["cnt"]) != "2" {
+		t.Fatalf("P1-5 COUNT(DISTINCT) failed: %+v err=%v", resDist, err)
 	}
 }
