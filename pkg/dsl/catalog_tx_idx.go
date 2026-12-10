@@ -1,13 +1,19 @@
 package dsl
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 
+	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/segment"
 )
+
+const synthIDBase uint64 = 1 << 62
 
 type undoEntry struct {
 	table   string
@@ -16,16 +22,38 @@ type undoEntry struct {
 	prevSeq uint64
 }
 
-// TxState tracks undo records for an active atomic transaction so any failure
-// or ROLLBACK reverts all writes while allowing Read-Your-Own-Writes.
+type tableStage struct {
+	puts      map[uint64]segment.Document
+	deletes   map[uint64]bool
+	nextSeq   uint64
+	seqInit   bool
+	affected  int
+}
+
+// TxState tracks staged writes (for isolation & crash safety) and undo records
+// for an active atomic transaction so any failure or ROLLBACK reverts all writes
+// while allowing Read-Your-Own-Writes.
 type TxState struct {
-	mu     sync.Mutex
-	active bool
-	undos  []undoEntry
+	mu       sync.Mutex
+	active   bool
+	aborted  bool
+	synthSeq uint64
+	staged   map[string]*tableStage
+	undos    []undoEntry
 }
 
 func (c *Catalog) NewTxState() *TxState {
 	return &TxState{}
+}
+
+func (tx *TxState) begin() {
+	tx.mu.Lock()
+	tx.active = true
+	tx.aborted = false
+	tx.synthSeq = 0
+	tx.staged = map[string]*tableStage{}
+	tx.undos = nil
+	tx.mu.Unlock()
 }
 
 func (tx *TxState) IsActive() bool {
@@ -36,6 +64,241 @@ func (tx *TxState) IsActive() bool {
 	a := tx.active
 	tx.mu.Unlock()
 	return a
+}
+
+func (tx *TxState) isAborted() bool {
+	if tx == nil {
+		return false
+	}
+	tx.mu.Lock()
+	a := tx.aborted
+	tx.mu.Unlock()
+	return a
+}
+
+func (tx *TxState) setAborted(v bool) {
+	if tx == nil {
+		return
+	}
+	tx.mu.Lock()
+	tx.aborted = v
+	tx.mu.Unlock()
+}
+
+func (tx *TxState) nextSynthID() uint64 {
+	tx.mu.Lock()
+	tx.synthSeq++
+	id := synthIDBase + tx.synthSeq
+	tx.mu.Unlock()
+	return id
+}
+
+func (tx *TxState) stageForLocked(mt *managedTable) *tableStage {
+	if tx.staged == nil {
+		tx.staged = map[string]*tableStage{}
+	}
+	st, ok := tx.staged[mt.spec.Name]
+	if !ok {
+		st = &tableStage{
+			puts:    map[uint64]segment.Document{},
+			deletes: map[uint64]bool{},
+			nextSeq: mt.spec.NextSeq,
+			seqInit: true,
+		}
+		tx.staged[mt.spec.Name] = st
+	}
+	return st
+}
+
+func (tx *TxState) overlayDocs(table string, docs []segment.Document, filter Expr) []segment.Document {
+	if tx == nil || !tx.IsActive() {
+		return docs
+	}
+	tx.mu.Lock()
+	st := tx.staged[strings.ToLower(table)]
+	if st == nil || (len(st.deletes) == 0 && len(st.puts) == 0) {
+		tx.mu.Unlock()
+		return docs
+	}
+	deletes := make(map[uint64]bool, len(st.deletes))
+	for k, v := range st.deletes {
+		deletes[k] = v
+	}
+	puts := make([]segment.Document, 0, len(st.puts))
+	for _, d := range st.puts {
+		puts = append(puts, d)
+	}
+	tx.mu.Unlock()
+
+	out := make([]segment.Document, 0, len(docs)+len(puts))
+	for _, d := range docs {
+		if !deletes[d.ID] {
+			out = append(out, d)
+		}
+	}
+	for _, d := range puts {
+		if filter == nil || evalExpr(d, filter) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (c *Catalog) acquireWriteLock(tx *TxState) error {
+	c.txLockMu.Lock()
+	defer c.txLockMu.Unlock()
+	if c.activeWriter != nil && c.activeWriter != tx {
+		return fmt.Errorf("database is locked: another write transaction is active")
+	}
+	if tx != nil && tx.IsActive() {
+		c.activeWriter = tx
+	}
+	return nil
+}
+
+func (c *Catalog) releaseWriteLock(tx *TxState) {
+	c.txLockMu.Lock()
+	if c.activeWriter == tx {
+		c.activeWriter = nil
+	}
+	c.txLockMu.Unlock()
+}
+
+type commitJournalEntry struct {
+	Table   string             `json:"table"`
+	PrevSeq uint64             `json:"prevSeq"`
+	Restore []segment.Document `json:"restore,omitempty"`
+	NewIDs  []uint64           `json:"newIDs,omitempty"`
+}
+
+type commitJournal struct {
+	Entries []commitJournalEntry `json:"entries"`
+}
+
+func (c *Catalog) journalPath() string {
+	return filepath.Join(c.dir, "tx_commit_journal.json")
+}
+
+func (c *Catalog) recoverCommitJournal() error {
+	raw, err := os.ReadFile(c.journalPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var j commitJournal
+	if err := json.Unmarshal(raw, &j); err != nil {
+		_ = os.Remove(c.journalPath())
+		return nil
+	}
+	for _, ent := range j.Entries {
+		mt, ok := c.tables[strings.ToLower(ent.Table)]
+		if !ok {
+			continue
+		}
+		mt.idxMu.Lock()
+		for _, nid := range ent.NewIDs {
+			if cur, found, _ := mt.target.Get(nid); found && cur != nil {
+				mt.unindexDocLocked(*cur)
+			}
+			_ = mt.target.Delete(nid)
+		}
+		for _, prev := range ent.Restore {
+			if newID, perr := mt.target.Put(prev.Key, prev.Payload, prev.Fields); perr == nil {
+				restored := prev
+				restored.ID = newID
+				mt.indexDocLocked(restored)
+			}
+		}
+		mt.spec.NextSeq = ent.PrevSeq
+		mt.idxMu.Unlock()
+	}
+	c.mu.Lock()
+	_ = c.persistLocked()
+	c.mu.Unlock()
+	_ = os.Remove(c.journalPath())
+	return nil
+}
+
+func (c *Catalog) commitTx(tx *TxState) (int, error) {
+	tx.mu.Lock()
+	staged := tx.staged
+	tx.staged = nil
+	tx.undos = nil
+	tx.active = false
+	tx.aborted = false
+	tx.mu.Unlock()
+	defer c.releaseWriteLock(tx)
+
+	if len(staged) == 0 {
+		c.mu.Lock()
+		_ = c.persistLocked()
+		c.mu.Unlock()
+		return 0, nil
+	}
+
+	// Build crash-recovery journal for deletes/seq before mutating mt.target
+	var j commitJournal
+	for tbl, st := range staged {
+		c.mu.RLock()
+		mt, ok := c.tables[tbl]
+		c.mu.RUnlock()
+		if !ok {
+			continue
+		}
+		ent := commitJournalEntry{Table: tbl, PrevSeq: mt.spec.NextSeq}
+		for delID := range st.deletes {
+			if prev, found, _ := mt.target.Get(delID); found && prev != nil {
+				ent.Restore = append(ent.Restore, *prev)
+			}
+		}
+		j.Entries = append(j.Entries, ent)
+	}
+	if jRaw, err := json.Marshal(j); err == nil {
+		_ = fsutil.WriteFileAtomic(c.journalPath(), jRaw, 0644)
+	}
+
+	total := 0
+	for tbl, st := range staged {
+		c.mu.RLock()
+		mt, ok := c.tables[tbl]
+		c.mu.RUnlock()
+		if !ok {
+			continue
+		}
+		mt.idxMu.Lock()
+		for delID := range st.deletes {
+			if cur, found, _ := mt.target.Get(delID); found && cur != nil {
+				mt.unindexDocLocked(*cur)
+			}
+			if err := mt.target.Delete(delID); err != nil {
+				mt.idxMu.Unlock()
+				return 0, err
+			}
+			total++
+		}
+		for _, doc := range st.puts {
+			newID, err := mt.target.Put(doc.Key, doc.Payload, doc.Fields)
+			if err != nil {
+				mt.idxMu.Unlock()
+				return 0, err
+			}
+			doc.ID = newID
+			mt.indexDocLocked(doc)
+			total++
+		}
+		if st.seqInit && st.nextSeq > mt.spec.NextSeq {
+			mt.spec.NextSeq = st.nextSeq
+		}
+		mt.idxMu.Unlock()
+	}
+
+	c.mu.Lock()
+	err := c.persistLocked()
+	c.mu.Unlock()
+	_ = os.Remove(c.journalPath())
+	return total, err
 }
 
 func (tx *TxState) recordUndo(table string, docID uint64, prev *segment.Document, prevSeq uint64) {
@@ -71,14 +334,17 @@ func (c *Catalog) RollbackTx(tx *TxState) error {
 }
 
 func (c *Catalog) rollbackTx(tx *TxState) error {
-	if tx == nil || !tx.active {
+	if tx == nil || !tx.IsActive() {
 		return fmt.Errorf("no active transaction to ROLLBACK")
 	}
 	tx.mu.Lock()
 	undos := tx.undos
 	tx.undos = nil
+	tx.staged = nil
 	tx.active = false
+	tx.aborted = false
 	tx.mu.Unlock()
+	c.releaseWriteLock(tx)
 
 	for i := len(undos) - 1; i >= 0; i-- {
 		u := undos[i]
@@ -242,13 +508,31 @@ func (mt *managedTable) unindexDocLocked(d segment.Document) {
 }
 
 func (mt *managedTable) findConflictLocked(doc segment.Document, conflictCols []string) (uint64, string, bool) {
+	return mt.findConflictWithStageLocked(doc, conflictCols, nil, 0)
+}
+
+func (mt *managedTable) findConflictWithStageLocked(doc segment.Document, conflictCols []string, stage *tableStage, ignoreID uint64) (uint64, string, bool) {
 	for _, ck := range mt.constraintListLocked() {
 		if len(conflictCols) > 0 && !sameCols(ck.cols, conflictCols) {
 			continue
 		}
-		if kv, ok := compositeKeyValue(ck.cols, doc); ok {
-			if existingID, exists := mt.uniqueIdx[ck.id][kv]; exists {
+		kv, ok := compositeKeyValue(ck.cols, doc)
+		if !ok {
+			continue
+		}
+		if existingID, exists := mt.uniqueIdx[ck.id][kv]; exists && existingID != ignoreID {
+			if stage == nil || !stage.deletes[existingID] {
 				return existingID, ck.id, true
+			}
+		}
+		if stage != nil {
+			for sid, sd := range stage.puts {
+				if sid == ignoreID {
+					continue
+				}
+				if skv, sok := compositeKeyValue(ck.cols, sd); sok && skv == kv {
+					return sid, ck.id, true
+				}
 			}
 		}
 	}
@@ -302,6 +586,9 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 	if err := validateInsertSchema(mt.spec.Columns, s); err != nil {
 		return nil, err
 	}
+	if err := c.acquireWriteLock(tx); err != nil {
+		return nil, err
+	}
 	cols := s.Cols
 	if len(cols) == 0 {
 		cols = []string{"key", "payload"}
@@ -310,11 +597,17 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 	mt.idxMu.Lock()
 	defer mt.idxMu.Unlock()
 
+	stagedMode := tx != nil && tx.IsActive()
+	var stage *tableStage
+	if stagedMode {
+		stage = tx.stageForLocked(mt)
+	}
+
 	rows := make([]map[string]any, 0, len(s.Rows))
 	var lastID uint64
 	affected := 0
 
-	for _, vals := range s.Rows {
+	for rIdx, vals := range s.Rows {
 		if len(cols) != len(vals) {
 			return nil, fmt.Errorf("column count (%d) != value count (%d)", len(cols), len(vals))
 		}
@@ -322,7 +615,8 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 		var payload []byte
 		fields := map[string]string{}
 		for i, col := range cols {
-			if strings.EqualFold(vals[i], "NULL") {
+			isNull := s.RowNulls != nil && rIdx < len(s.RowNulls) && i < len(s.RowNulls[rIdx]) && s.RowNulls[rIdx][i]
+			if isNull {
 				continue
 			}
 			switch col {
@@ -335,19 +629,36 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 			}
 		}
 
-		prevSeq := mt.spec.NextSeq
+		var prevSeq uint64
+		if stagedMode {
+			prevSeq = stage.nextSeq
+		} else {
+			prevSeq = mt.spec.NextSeq
+		}
 		var assignedAutoID uint64
 		if mt.spec.AutoIncCol != "" {
 			if cur, exists := fields[mt.spec.AutoIncCol]; !exists || cur == "" || cur == "0" {
-				if mt.spec.NextSeq == 0 {
-					mt.spec.NextSeq = 1
+				if stagedMode {
+					if stage.nextSeq == 0 {
+						stage.nextSeq = 1
+					}
+					assignedAutoID = stage.nextSeq
+					stage.nextSeq++
+				} else {
+					if mt.spec.NextSeq == 0 {
+						mt.spec.NextSeq = 1
+					}
+					assignedAutoID = mt.spec.NextSeq
+					mt.spec.NextSeq++
 				}
-				assignedAutoID = mt.spec.NextSeq
-				mt.spec.NextSeq++
 				fields[mt.spec.AutoIncCol] = strconv.FormatUint(assignedAutoID, 10)
 			} else if parsed, err := strconv.ParseUint(cur, 10, 64); err == nil {
 				assignedAutoID = parsed
-				if parsed >= mt.spec.NextSeq {
+				if stagedMode {
+					if parsed >= stage.nextSeq {
+						stage.nextSeq = parsed + 1
+					}
+				} else if parsed >= mt.spec.NextSeq {
 					mt.spec.NextSeq = parsed + 1
 				}
 			}
@@ -357,16 +668,37 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 		}
 
 		cand := segment.Document{Key: key, Fields: fields, Payload: payload}
-		if existingID, ckName, conflict := mt.findConflictLocked(cand, s.ConflictCols); conflict {
+		if existingID, ckName, conflict := mt.findConflictWithStageLocked(cand, s.ConflictCols, stage, 0); conflict {
 			switch s.ConflictPolicy {
 			case "IGNORE":
 				if assignedAutoID > 0 {
-					mt.spec.NextSeq = prevSeq
+					if stagedMode {
+						stage.nextSeq = prevSeq
+					} else {
+						mt.spec.NextSeq = prevSeq
+					}
 				}
 				continue
 			case "REPLACE":
 				if mt.target.IsAppendOnly() {
 					return nil, fmt.Errorf("append-only table does not support REPLACE")
+				}
+				if stagedMode {
+					if existingID >= synthIDBase {
+						delete(stage.puts, existingID)
+					} else {
+						stage.deletes[existingID] = true
+					}
+					newID := tx.nextSynthID()
+					cand.ID = newID
+					stage.puts[newID] = cand
+					affected++
+					lastID = assignedAutoID
+					if lastID == 0 {
+						lastID = newID
+					}
+					rows = append(rows, map[string]any{"doc_id": newID, "id": lastID})
+					continue
 				}
 				prevDoc, found, _ := mt.target.Get(existingID)
 				if found && prevDoc != nil {
@@ -377,7 +709,6 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				if err != nil {
 					return nil, err
 				}
-				tx.recordUndo(mt.spec.Name, newID, prevDoc, prevSeq)
 				cand.ID = newID
 				mt.indexDocLocked(cand)
 				affected++
@@ -392,16 +723,29 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 					return nil, fmt.Errorf("append-only table does not support DO UPDATE")
 				}
 				if assignedAutoID > 0 {
-					mt.spec.NextSeq = prevSeq
+					if stagedMode {
+						stage.nextSeq = prevSeq
+					} else {
+						mt.spec.NextSeq = prevSeq
+					}
 				}
-				prevDoc, found, _ := mt.target.Get(existingID)
+				var prevDoc *segment.Document
+				var found bool
+				if stagedMode && existingID >= synthIDBase {
+					if sd, ok := stage.puts[existingID]; ok {
+						cp := sd
+						prevDoc = &cp
+						found = true
+					}
+				} else {
+					prevDoc, found, _ = mt.target.Get(existingID)
+				}
 				if !found || prevDoc == nil {
 					continue
 				}
 				if s.ConflictWhere != nil && !evalExpr(*prevDoc, s.ConflictWhere) {
 					continue
 				}
-				mt.unindexDocLocked(*prevDoc)
 				newFields := map[string]string{}
 				for k, v := range prevDoc.Fields {
 					newFields[k] = v
@@ -410,36 +754,51 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				newKey := prevDoc.Key
 				for k, sv := range s.ConflictSets {
 					val := sv.Literal
+					isNull := sv.IsNull
 					if sv.ExcludedCol != "" {
 						if ev, ok := docField(cand, sv.ExcludedCol); ok {
 							val = ev
+							isNull = false
 						} else {
-							val = "NULL"
+							val = ""
+							isNull = true
 						}
 					}
 					switch k {
 					case "key":
 						newKey = val
 					case "payload":
-						if strings.EqualFold(val, "NULL") {
+						if isNull {
 							newPayload = nil
 						} else {
 							newPayload = []byte(val)
 						}
 					default:
-						if strings.EqualFold(val, "NULL") {
+						if isNull {
 							delete(newFields, k)
 						} else {
 							newFields[k] = val
 						}
 					}
 				}
+				if stagedMode {
+					if existingID >= synthIDBase {
+						delete(stage.puts, existingID)
+					} else {
+						stage.deletes[existingID] = true
+					}
+					newID := tx.nextSynthID()
+					stage.puts[newID] = segment.Document{ID: newID, Key: newKey, Fields: newFields, Payload: newPayload}
+					affected++
+					rows = append(rows, map[string]any{"doc_id": newID})
+					continue
+				}
+				mt.unindexDocLocked(*prevDoc)
 				_ = mt.target.Delete(existingID)
 				newID, err := mt.target.Put(newKey, newPayload, newFields)
 				if err != nil {
 					return nil, err
 				}
-				tx.recordUndo(mt.spec.Name, newID, prevDoc, prevSeq)
 				updated := segment.Document{ID: newID, Key: newKey, Fields: newFields, Payload: newPayload}
 				mt.indexDocLocked(updated)
 				affected++
@@ -447,17 +806,34 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				continue
 			default:
 				if assignedAutoID > 0 {
-					mt.spec.NextSeq = prevSeq
+					if stagedMode {
+						stage.nextSeq = prevSeq
+					} else {
+						mt.spec.NextSeq = prevSeq
+					}
 				}
 				return nil, fmt.Errorf("UNIQUE/PRIMARY KEY constraint failed (%s)", ckName)
 			}
+		}
+
+		if stagedMode {
+			id := tx.nextSynthID()
+			cand.ID = id
+			stage.puts[id] = cand
+			affected++
+			if assignedAutoID > 0 {
+				lastID = assignedAutoID
+			} else {
+				lastID = id
+			}
+			rows = append(rows, map[string]any{"doc_id": id, "id": lastID, "key": key})
+			continue
 		}
 
 		id, err := mt.target.Put(key, payload, fields)
 		if err != nil {
 			return nil, err
 		}
-		tx.recordUndo(mt.spec.Name, id, nil, prevSeq)
 		cand.ID = id
 		mt.indexDocLocked(cand)
 		affected++
@@ -508,13 +884,29 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 	if err := validateUpdateSchema(mt.spec.Columns, s); err != nil {
 		return nil, err
 	}
-	cands, err := fetchTableCandidates(mt, s.Where)
+	if err := c.acquireWriteLock(tx); err != nil {
+		return nil, err
+	}
+	stagedMode := tx != nil && tx.IsActive()
+	var cands []segment.Document
+	var err error
+	if stagedMode {
+		cands, err = mt.target.AllDocs()
+	} else {
+		cands, err = fetchTableCandidates(mt, s.Where)
+	}
 	if err != nil {
 		return nil, err
 	}
+	cands = tx.overlayDocs(mt.spec.Name, cands, s.Where)
 
 	mt.idxMu.Lock()
 	defer mt.idxMu.Unlock()
+
+	var stage *tableStage
+	if stagedMode {
+		stage = tx.stageForLocked(mt)
+	}
 
 	affected := 0
 	for _, d := range cands {
@@ -522,7 +914,6 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 			continue
 		}
 		prev := d
-		mt.unindexDocLocked(d)
 
 		newFields := map[string]string{}
 		for k, v := range d.Fields {
@@ -531,14 +922,13 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 		newPayload := d.Payload
 		newKey := d.Key
 		for k, v := range s.Sets {
-			isNull := false
+			isNull := s.SetNulls != nil && s.SetNulls[k]
 			if s.SetExprs != nil && s.SetExprs[k] != nil {
 				v, isNull = s.SetExprs[k].Eval(d)
 				if !isNull {
 					for _, col := range mt.spec.Columns {
 						if strings.EqualFold(col.Name, k) {
 							if err := validateColumnValue(k, col.Type, v); err != nil {
-								mt.indexDocLocked(prev)
 								return nil, err
 							}
 							break
@@ -550,9 +940,13 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 			case "key":
 				newKey = v
 			case "payload":
-				newPayload = []byte(v)
+				if isNull {
+					newPayload = nil
+				} else {
+					newPayload = []byte(v)
+				}
 			default:
-				if isNull || strings.EqualFold(v, "NULL") {
+				if isNull {
 					delete(newFields, k)
 				} else {
 					newFields[k] = v
@@ -561,11 +955,24 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 		}
 
 		updated := segment.Document{Key: newKey, Fields: newFields, Payload: newPayload}
-		if _, ckName, conflict := mt.findConflictLocked(updated, nil); conflict {
-			mt.indexDocLocked(prev)
+		if _, ckName, conflict := mt.findConflictWithStageLocked(updated, nil, stage, d.ID); conflict {
 			return nil, fmt.Errorf("UNIQUE/PRIMARY KEY constraint failed (%s)", ckName)
 		}
 
+		if stagedMode {
+			if d.ID >= synthIDBase {
+				delete(stage.puts, d.ID)
+			} else {
+				stage.deletes[d.ID] = true
+			}
+			newID := tx.nextSynthID()
+			updated.ID = newID
+			stage.puts[newID] = updated
+			affected++
+			continue
+		}
+
+		mt.unindexDocLocked(prev)
 		if err := mt.target.Delete(d.ID); err != nil {
 			mt.indexDocLocked(prev)
 			return nil, err
@@ -574,7 +981,6 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 		if err != nil {
 			return nil, err
 		}
-		tx.recordUndo(mt.spec.Name, newID, &prev, 0)
 		updated.ID = newID
 		mt.indexDocLocked(updated)
 		affected++
@@ -586,17 +992,42 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 	if mt.target.IsAppendOnly() {
 		return nil, fmt.Errorf("append-only store is immutable (DELETE not allowed)")
 	}
-	cands, err := fetchTableCandidates(mt, s.Where)
+	if err := c.acquireWriteLock(tx); err != nil {
+		return nil, err
+	}
+	stagedMode := tx != nil && tx.IsActive()
+	var cands []segment.Document
+	var err error
+	if stagedMode {
+		cands, err = mt.target.AllDocs()
+	} else {
+		cands, err = fetchTableCandidates(mt, s.Where)
+	}
 	if err != nil {
 		return nil, err
 	}
+	cands = tx.overlayDocs(mt.spec.Name, cands, s.Where)
 
 	mt.idxMu.Lock()
 	defer mt.idxMu.Unlock()
 
+	var stage *tableStage
+	if stagedMode {
+		stage = tx.stageForLocked(mt)
+	}
+
 	affected := 0
 	for _, d := range cands {
 		if s.Where != nil && !evalExpr(d, s.Where) {
+			continue
+		}
+		if stagedMode {
+			if d.ID >= synthIDBase {
+				delete(stage.puts, d.ID)
+			} else {
+				stage.deletes[d.ID] = true
+			}
+			affected++
 			continue
 		}
 		prev := d
@@ -605,15 +1036,42 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 			mt.indexDocLocked(prev)
 			return nil, err
 		}
-		tx.recordUndo(mt.spec.Name, 0, &prev, 0)
 		affected++
 	}
 	return &Result{Command: "DELETE", Affected: affected}, nil
 }
 
 func (c *Catalog) execSelectTable(mt *managedTable, s *SelectStmt) (*Result, error) {
+	return c.execSelectTableTx(mt, s, nil)
+}
+
+func (c *Catalog) execSelectTableTx(mt *managedTable, s *SelectStmt, tx *TxState) (*Result, error) {
+	hasStage := false
+	if tx != nil && tx.IsActive() {
+		tx.mu.Lock()
+		st := tx.staged[mt.spec.Name]
+		hasStage = st != nil && (len(st.puts) > 0 || len(st.deletes) > 0)
+		tx.mu.Unlock()
+	}
+
 	mt.idxMu.RLock()
 	colTypes := mt.colTypes
+	if hasStage {
+		mt.idxMu.RUnlock()
+		all, err := mt.target.AllDocs()
+		if err != nil {
+			return nil, err
+		}
+		all = tx.overlayDocs(mt.spec.Name, all, nil)
+		var matched []segment.Document
+		for _, d := range all {
+			if s.Where == nil || evalExpr(d, s.Where) {
+				matched = append(matched, d)
+			}
+		}
+		return projectAndShapeSelect(matched, s, colTypes), nil
+	}
+
 	// P0-7: Exact-value secondary index lookup for `col = 'val'` when indexed
 	if ce, ok := s.Where.(*CompareExpr); ok && ce.Op == "=" {
 		if valMap, indexed := mt.fieldIdx[ce.Col]; indexed {

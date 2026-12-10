@@ -313,7 +313,7 @@ func execSelectWithTypes(target Target, s *SelectStmt, colTypes map[string]strin
 	}
 
 	fetchLimit := -1 // unlimited unless pushed down
-	if !hasAgg && !s.Distinct && len(s.OrderBy) == 0 && s.Limit > 0 {
+	if !hasAgg && !s.Distinct && len(s.OrderBy) == 0 && s.Limit >= 0 {
 		// Only push down LIMIT directly if the WHERE clause is purely a MATCH index query
 		if ce, ok := s.Where.(*CompareExpr); ok && ce.Op == "MATCH" {
 			fetchLimit = s.Limit + s.Offset
@@ -344,7 +344,7 @@ func execSelectWithTypes(target Target, s *SelectStmt, colTypes map[string]strin
 				matched = matched[s.Offset:]
 			}
 		}
-		if s.Limit > 0 && len(matched) > s.Limit {
+		if s.Limit >= 0 && len(matched) > s.Limit {
 			matched = matched[:s.Limit]
 		}
 		rows = make([]map[string]any, 0, len(matched))
@@ -788,7 +788,7 @@ func aggregateDocs(docs []segment.Document, s *SelectStmt) []map[string]any {
 			return false
 		})
 	}
-	if s.Limit > 0 && len(rows) > s.Limit {
+	if s.Limit >= 0 && len(rows) > s.Limit {
 		rows = rows[:s.Limit]
 	}
 	return rows

@@ -604,3 +604,115 @@ func TestP1MigrationFeatures(t *testing.T) {
 		t.Fatalf("missing fp-42-3 in JOIN pushdown result")
 	}
 }
+
+func TestZ1ToZ8AndSection14Fixes(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cat.Exec(`
+		CREATE TABLE al (id INTEGER PRIMARY KEY AUTOINCREMENT, sid INTEGER, nm STRING, st STRING, cvss REAL);
+		CREATE TABLE tri (pid INTEGER, fp STRING, state STRING, PRIMARY KEY (pid, fp));
+		INSERT INTO al (sid, nm, st, cvss) VALUES (1, 'alpha', 'ok', 7.5), (1, 'beta', NULL, NULL), (2, 'gamma', 'NULL', 9.0);
+		INSERT INTO tri (pid, fp, state) VALUES (1, 'f1', 'NOT_SET'), (1, 'f2', 'CONFIRMED');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Z-6 & Z-7: numeric NULL vs literal string "NULL"
+	if _, err := cat.ExecParams(`INSERT INTO al (sid, nm, st, cvss) VALUES (?, ?, ?, ?)`, 3, "delta", "NULL", nil); err != nil {
+		t.Fatalf("Z-6 numeric NULL param failed: %v", err)
+	}
+	if _, err := cat.Exec(`UPDATE al SET cvss = NULL WHERE id = 1`); err != nil {
+		t.Fatalf("Z-6 UPDATE numeric NULL failed: %v", err)
+	}
+	rZ7, err := cat.Exec(`SELECT st, cvss FROM al WHERE id = 3`)
+	if err != nil || rZ7.Rows[0]["st"] != "NULL" {
+		t.Fatalf("Z-7 literal 'NULL' string failed: %+v err=%v", rZ7, err)
+	}
+	rZ6, err := cat.Exec(`SELECT cvss FROM al WHERE id = 4`)
+	if err != nil || rZ6.Rows[0]["cvss"] != nil {
+		t.Fatalf("Z-6 expected nil cvss, got %+v err=%v", rZ6, err)
+	}
+
+	// Z-4: single-table alias.col & table.col in SELECT, WHERE, COALESCE, UPDATE, DELETE, ON CONFLICT WHERE
+	rZ4a, err := cat.Exec(`SELECT a.nm FROM al a WHERE a.sid = 1 ORDER BY a.id ASC`)
+	if err != nil || rZ4a.Count != 2 || rZ4a.Rows[0]["nm"] != "alpha" {
+		t.Fatalf("Z-4 SELECT a.nm FROM al a failed: %+v err=%v", rZ4a, err)
+	}
+	rZ4b, err := cat.Exec(`SELECT COUNT(*) AS c FROM al WHERE al.sid = 1`)
+	if err != nil || fmt.Sprint(rZ4b.Rows[0]["c"]) != "2" {
+		t.Fatalf("Z-4 WHERE al.sid=1 failed: %+v err=%v", rZ4b, err)
+	}
+	rZ4c, err := cat.Exec(`SELECT COALESCE(al.st, '-') AS s FROM al WHERE al.id = 2`)
+	if err != nil || rZ4c.Rows[0]["s"] != "-" {
+		t.Fatalf("Z-4 COALESCE(al.st) failed: %+v err=%v", rZ4c, err)
+	}
+	if _, err := cat.Exec(`SELECT bad.nm FROM al a`); err == nil {
+		t.Fatalf("Z-4 expected error on unknown alias bad.nm")
+	}
+	if _, err := cat.Exec(`INSERT INTO tri (pid, fp, state) VALUES (1, 'f1', 'FIXED'), (1, 'f2', 'FIXED') ON CONFLICT (pid, fp) DO UPDATE SET state = excluded.state WHERE tri.state = 'NOT_SET'`); err != nil {
+		t.Fatalf("Z-4/Y-3 ON CONFLICT WHERE tri.state failed: %v", err)
+	}
+	rTri, err := cat.Exec(`SELECT fp, state FROM tri ORDER BY fp ASC`)
+	if err != nil || rTri.Rows[0]["state"] != "FIXED" || rTri.Rows[1]["state"] != "CONFIRMED" {
+		t.Fatalf("Z-4/Y-3 unexpected tri states: %+v err=%v", rTri, err)
+	}
+
+	// 1-4 extras: LIMIT 0, IN (SELECT MAX(id)), AS-less alias
+	rLim0, err := cat.Exec(`SELECT id FROM al LIMIT 0`)
+	if err != nil || rLim0.Count != 0 {
+		t.Fatalf("LIMIT 0 failed: %+v err=%v", rLim0, err)
+	}
+	rSubAgg, err := cat.Exec(`SELECT nm scan_name FROM al WHERE id IN (SELECT MAX(id) FROM al)`)
+	if err != nil || rSubAgg.Count != 1 || rSubAgg.Rows[0]["scan_name"] != "delta" {
+		t.Fatalf("IN (SELECT MAX(id)) / AS-less alias failed: %+v err=%v", rSubAgg, err)
+	}
+
+	// Z-2, Z-3, Z-8: Session isolation, lock, abort-on-error
+	tx1 := cat.NewTxState()
+	tx2 := cat.NewTxState()
+	if _, err := cat.ExecAllCtxParamsTx(t.Context(), `BEGIN; INSERT INTO al (sid, nm) VALUES (9, 'uncommitted')`, nil, tx1); err != nil {
+		t.Fatalf("tx1 begin/insert: %v", err)
+	}
+	// Z-3: tx2 must NOT see uncommitted row; tx1 MUST see it
+	r2, err := cat.ExecAllCtxParamsTx(t.Context(), `SELECT nm FROM al WHERE sid = 9`, nil, tx2)
+	if err != nil || r2[0].Count != 0 {
+		t.Fatalf("Z-3 failed: tx2 saw uncommitted row: %+v err=%v", r2, err)
+	}
+	r1, err := cat.ExecAllCtxParamsTx(t.Context(), `SELECT nm FROM al WHERE sid = 9`, nil, tx1)
+	if err != nil || r1[0].Count != 1 {
+		t.Fatalf("RYOW failed: tx1 did not see its own uncommitted row: %+v err=%v", r1, err)
+	}
+	// Z-2: concurrent write from tx2 rejected cleanly while tx1 holds write lock
+	if _, err := cat.ExecAllCtxParamsTx(t.Context(), `UPDATE al SET nm = 'race' WHERE id = 1`, nil, tx2); err == nil {
+		t.Fatalf("Z-2 expected database locked error for concurrent write")
+	}
+	// Z-8: error inside tx1 aborts tx1 and rejects further writes until ROLLBACK
+	if _, err := cat.ExecAllCtxParamsTx(t.Context(), `INSERT INTO nonexistent (a) VALUES (1)`, nil, tx1); err == nil {
+		t.Fatalf("expected error on nonexistent table")
+	}
+	if _, err := cat.ExecAllCtxParamsTx(t.Context(), `INSERT INTO al (sid, nm) VALUES (9, 'after_err')`, nil, tx1); err == nil {
+		t.Fatalf("Z-8 failed: expected error on statement after aborted tx error")
+	}
+	if _, err := cat.ExecAllCtxParamsTx(t.Context(), `ROLLBACK`, nil, tx1); err != nil {
+		t.Fatalf("Z-8 ROLLBACK failed: %v", err)
+	}
+	// Z-1: crash / close without COMMIT leaves 0 uncommitted changes on disk
+	if _, err := cat.ExecAllCtxParamsTx(t.Context(), `BEGIN; INSERT INTO al (sid, nm) VALUES (99, 'crashed')`, nil, tx1); err != nil {
+		t.Fatalf("Z-1 begin/insert: %v", err)
+	}
+	_ = cat.Close()
+
+	catReopen, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catReopen.Close()
+	rZ1, err := catReopen.Exec(`SELECT nm FROM al WHERE sid = 99`)
+	if err != nil || rZ1.Count != 0 {
+		t.Fatalf("Z-1 failed: uncommitted row persisted after reopen: %+v err=%v", rZ1, err)
+	}
+}

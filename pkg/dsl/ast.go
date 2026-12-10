@@ -204,6 +204,7 @@ type SelectStmt struct {
 type ConflictSetVal struct {
 	Literal     string
 	ExcludedCol string
+	IsNull      bool
 }
 
 type InsertStmt struct {
@@ -213,13 +214,16 @@ type InsertStmt struct {
 	ConflictSets   map[string]ConflictSetVal
 	ConflictWhere  Expr
 	Table          string
+	Alias          string
 	Cols           []string
 	Rows           [][]string
+	RowNulls       [][]bool
 }
 
 type UpdateStmt struct {
 	Table    string
 	Sets     map[string]string
+	SetNulls map[string]bool
 	SetExprs map[string]ScalarExpr
 	Where    Expr
 }
@@ -739,7 +743,7 @@ func (p *parser) parseAlterTable() (*AlterTableStmt, error) {
 
 func (p *parser) parseSelect() (*SelectStmt, error) {
 	p.next() // SELECT
-	st := &SelectStmt{Limit: 0}
+	st := &SelectStmt{Limit: -1}
 	if p.matchUpper("DISTINCT") {
 		st.Distinct = true
 	}
@@ -765,7 +769,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		if aTok, ok := p.next(); ok {
 			st.Alias = strings.ToLower(aTok.val)
 		}
-	} else if nt := p.peekUpper(); nt != "" && nt != ";" && nt != "WHERE" && nt != "GROUP" && nt != "HAVING" && nt != "ORDER" && nt != "LIMIT" && nt != "OFFSET" && nt != "JOIN" && nt != "INNER" && nt != "LEFT" {
+	} else if nt := p.peekUpper(); nt != "" && nt != ";" && nt != ")" && nt != "WHERE" && nt != "GROUP" && nt != "HAVING" && nt != "ORDER" && nt != "LIMIT" && nt != "OFFSET" && nt != "JOIN" && nt != "INNER" && nt != "LEFT" {
 		st.Alias = strings.ToLower(nt)
 		p.next()
 	}
@@ -825,7 +829,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		}
 		for p.pos < len(p.toks) {
 			u := p.peekUpper()
-			if u == "HAVING" || u == "ORDER" || u == "LIMIT" || u == "OFFSET" || u == ";" {
+			if u == "HAVING" || u == "ORDER" || u == "LIMIT" || u == "OFFSET" || u == ";" || u == ")" {
 				break
 			}
 			if p.matchUpper(",") {
@@ -848,7 +852,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		}
 		for p.pos < len(p.toks) {
 			u := p.peekUpper()
-			if u == "LIMIT" || u == "OFFSET" || u == ";" {
+			if u == "LIMIT" || u == "OFFSET" || u == ";" || u == ")" {
 				break
 			}
 			if p.matchUpper(",") {
@@ -884,7 +888,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		}
 		var n int
 		_, _ = fmt.Sscanf(t.val, "%d", &n)
-		if n > 0 {
+		if n >= 0 {
 			st.Limit = n
 		}
 	}
@@ -1004,6 +1008,9 @@ func (p *parser) parseSelectItem() (SelectItem, error) {
 			return SelectItem{}, fmt.Errorf("expected alias after AS")
 		}
 		item.Alias = strings.ToLower(al.val)
+	} else if nt, ok := p.peek(); ok && nt.kind == "ident" && strings.ToUpper(nt.val) != "FROM" {
+		p.next()
+		item.Alias = strings.ToLower(nt.val)
 	}
 	if nextUp := p.peekUpper(); nextUp != "," && nextUp != "FROM" {
 		return SelectItem{}, fmt.Errorf("unexpected token %q in SELECT list", nextUp)
@@ -1034,6 +1041,11 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		ConflictPolicy: conflictPolicy,
 		Table:          tbl.val,
 	}
+	if p.matchUpper("AS") {
+		if aTok, ok := p.next(); ok {
+			st.Alias = strings.ToLower(aTok.val)
+		}
+	}
 	if p.matchUpper("(") {
 		for p.pos < len(p.toks) && p.peekUpper() != ")" {
 			if p.matchUpper(",") {
@@ -1054,17 +1066,20 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			return nil, err
 		}
 		var row []string
+		var nulls []bool
 		for p.pos < len(p.toks) && p.peekUpper() != ")" {
 			if p.matchUpper(",") {
 				continue
 			}
 			v, _ := p.next()
 			row = append(row, v.val)
+			nulls = append(nulls, v.kind == "ident" && strings.EqualFold(v.val, "NULL"))
 		}
 		if err := p.expectSym(")"); err != nil {
 			return nil, err
 		}
 		st.Rows = append(st.Rows, row)
+		st.RowNulls = append(st.RowNulls, nulls)
 		if !p.matchUpper(",") {
 			break
 		}
@@ -1118,6 +1133,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 				} else {
 					st.ConflictSets[strings.ToLower(col.val)] = ConflictSetVal{
 						Literal: val.val,
+						IsNull:  val.kind == "ident" && strings.EqualFold(val.val, "NULL"),
 					}
 				}
 			}
@@ -1196,7 +1212,7 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 	if !p.matchUpper("SET") {
 		return nil, fmt.Errorf("expected SET")
 	}
-	st := &UpdateStmt{Table: tbl.val, Sets: map[string]string{}, SetExprs: map[string]ScalarExpr{}}
+	st := &UpdateStmt{Table: tbl.val, Sets: map[string]string{}, SetNulls: map[string]bool{}, SetExprs: map[string]ScalarExpr{}}
 	for p.pos < len(p.toks) && p.peekUpper() != "WHERE" && p.peekUpper() != ";" {
 		if p.matchUpper(",") {
 			continue
@@ -1217,6 +1233,7 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 		if lit, ok := ex.(*scalarLit); ok {
 			if lit.isNull {
 				st.Sets[colLow] = "NULL"
+				st.SetNulls[colLow] = true
 			} else {
 				st.Sets[colLow] = lit.val
 			}

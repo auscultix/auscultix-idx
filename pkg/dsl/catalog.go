@@ -50,10 +50,12 @@ type managedTable struct {
 // Catalog manages multiple named tables, each backed by its own DDL-selected
 // storage engine (mutable or append_only) and segment layout (row, columnar, or hybrid).
 type Catalog struct {
-	mu     sync.RWMutex
-	dir    string
-	lock   *fsutil.Lock
-	tables map[string]*managedTable
+	mu           sync.RWMutex
+	dir          string
+	lock         *fsutil.Lock
+	tables       map[string]*managedTable
+	txLockMu     sync.Mutex
+	activeWriter *TxState
 }
 
 func OpenCatalog(dir string) (*Catalog, error) {
@@ -91,6 +93,10 @@ func OpenCatalog(dir string) (*Catalog, error) {
 	} else if !os.IsNotExist(err) {
 		_ = lock.Release()
 		return nil, err
+	}
+	if err := c.recoverCommitJournal(); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("recover commit journal: %w", err)
 	}
 	return c, nil
 }
@@ -218,14 +224,17 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	stmts, err := parseStatementsParams(sql, params)
-	if err != nil {
-		return nil, err
-	}
 	localTx := false
 	if tx == nil {
 		tx = c.NewTxState()
 		localTx = true
+	}
+	stmts, err := parseStatementsParams(sql, params)
+	if err != nil {
+		if !localTx && tx.IsActive() {
+			tx.setAborted(true)
+		}
+		return nil, err
 	}
 	out := make([]*Result, 0, len(stmts))
 
@@ -253,7 +262,7 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 				return nil, err
 			}
 			if len(s.Joins) > 0 || s.Join != nil {
-				res, execErr = c.execSelectWithJoin(s)
+				res, execErr = c.execSelectWithJoinTx(s, tx)
 			} else {
 				res, execErr = c.execOnTableTx(s.Table, s, tx)
 			}
@@ -291,11 +300,10 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 		if txs, ok := st.(*TxStmt); ok {
 			switch txs.Action {
 			case "BEGIN":
-				if tx.active {
+				if tx.IsActive() {
 					return nil, fmt.Errorf("transaction already active")
 				}
-				tx.active = true
-				tx.undos = nil
+				tx.begin()
 				out = append(out, &Result{Command: "BEGIN"})
 			case "ROLLBACK":
 				if err := c.rollbackTx(tx); err != nil {
@@ -303,32 +311,198 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 				}
 				out = append(out, &Result{Command: "ROLLBACK"})
 			case "COMMIT":
-				if !tx.active {
+				if !tx.IsActive() {
 					return nil, fmt.Errorf("no active transaction to COMMIT")
 				}
-				tx.mu.Lock()
-				cnt := len(tx.undos)
-				tx.undos = nil
-				tx.active = false
-				tx.mu.Unlock()
-				c.mu.Lock()
-				_ = c.persistLocked()
-				c.mu.Unlock()
+				if tx.isAborted() {
+					_ = c.rollbackTx(tx)
+					return nil, fmt.Errorf("current transaction is aborted, rolled back instead of COMMIT")
+				}
+				cnt, err := c.commitTx(tx)
+				if err != nil {
+					return nil, err
+				}
 				out = append(out, &Result{Command: "COMMIT", Affected: cnt})
 			}
 			continue
 		}
 
+		if tx.isAborted() {
+			return nil, fmt.Errorf("current transaction is aborted, commands ignored until ROLLBACK")
+		}
+
 		res, err := execSingle(st)
 		if err != nil {
-			if tx.active {
-				_ = c.rollbackTx(tx)
+			if tx.IsActive() {
+				if localTx {
+					_ = c.rollbackTx(tx)
+				} else {
+					tx.setAborted(true)
+				}
 			}
 			return nil, err
 		}
 		out = append(out, res)
 	}
+	if localTx && tx.IsActive() {
+		_ = c.rollbackTx(tx)
+	}
 	return out, nil
+}
+
+func normalizeQualCol(col, tblLow, aliasLow string) (string, error) {
+	pfx, rest, hasDot := strings.Cut(strings.ToLower(col), ".")
+	if !hasDot {
+		return col, nil
+	}
+	if pfx == tblLow || (aliasLow != "" && pfx == aliasLow) {
+		return rest, nil
+	}
+	return "", fmt.Errorf("unknown table or alias %q in %q", pfx, col)
+}
+
+func normalizeExprQuals(ex Expr, tblLow, aliasLow string) error {
+	if ex == nil {
+		return nil
+	}
+	switch e := ex.(type) {
+	case *BinaryExpr:
+		if err := normalizeExprQuals(e.Left, tblLow, aliasLow); err != nil {
+			return err
+		}
+		return normalizeExprQuals(e.Right, tblLow, aliasLow)
+	case *NotExpr:
+		return normalizeExprQuals(e.Inner, tblLow, aliasLow)
+	case *CompareExpr:
+		c, err := normalizeQualCol(e.Col, tblLow, aliasLow)
+		if err != nil {
+			return err
+		}
+		e.Col = c
+		if e.ValCol != "" {
+			vc, err := normalizeQualCol(e.ValCol, tblLow, aliasLow)
+			if err != nil {
+				return err
+			}
+			e.ValCol = vc
+		}
+	case *InExpr:
+		c, err := normalizeQualCol(e.Col, tblLow, aliasLow)
+		if err != nil {
+			return err
+		}
+		e.Col = c
+	case *BetweenExpr:
+		c, err := normalizeQualCol(e.Col, tblLow, aliasLow)
+		if err != nil {
+			return err
+		}
+		e.Col = c
+	case *IsNullExpr:
+		c, err := normalizeQualCol(e.Col, tblLow, aliasLow)
+		if err != nil {
+			return err
+		}
+		e.Col = c
+	}
+	return nil
+}
+
+func normalizeScalarQuals(ex ScalarExpr, tblLow, aliasLow string) error {
+	if ex == nil {
+		return nil
+	}
+	switch e := ex.(type) {
+	case *scalarCol:
+		c, err := normalizeQualCol(e.col, tblLow, aliasLow)
+		if err != nil {
+			return err
+		}
+		e.col = c
+	case *scalarBin:
+		if err := normalizeScalarQuals(e.left, tblLow, aliasLow); err != nil {
+			return err
+		}
+		return normalizeScalarQuals(e.right, tblLow, aliasLow)
+	case *scalarFunc:
+		for _, a := range e.args {
+			if err := normalizeScalarQuals(a, tblLow, aliasLow); err != nil {
+				return err
+			}
+		}
+	case *scalarCase:
+		if err := normalizeScalarQuals(e.target, tblLow, aliasLow); err != nil {
+			return err
+		}
+		for _, br := range e.branches {
+			if err := normalizeExprQuals(br.cond, tblLow, aliasLow); err != nil {
+				return err
+			}
+			if err := normalizeScalarQuals(br.eq, tblLow, aliasLow); err != nil {
+				return err
+			}
+			if err := normalizeScalarQuals(br.then, tblLow, aliasLow); err != nil {
+				return err
+			}
+		}
+		return normalizeScalarQuals(e.elseExpr, tblLow, aliasLow)
+	}
+	return nil
+}
+
+func normalizeSingleTableStmt(tbl string, st any) error {
+	tblLow := strings.ToLower(tbl)
+	switch s := st.(type) {
+	case *SelectStmt:
+		al := strings.ToLower(s.Alias)
+		for i := range s.Items {
+			it := &s.Items[i]
+			if it.Col != "*" && !strings.Contains(it.Col, "(") {
+				c, err := normalizeQualCol(it.Col, tblLow, al)
+				if err != nil {
+					return err
+				}
+				if c != it.Col && it.Alias == "" && it.Expr == nil {
+					it.Alias = c
+				}
+				it.Col = c
+			}
+			if err := normalizeScalarQuals(it.Expr, tblLow, al); err != nil {
+				return err
+			}
+		}
+		if err := normalizeExprQuals(s.Where, tblLow, al); err != nil {
+			return err
+		}
+		for i := range s.GroupBy {
+			c, err := normalizeQualCol(s.GroupBy[i], tblLow, al)
+			if err != nil {
+				return err
+			}
+			s.GroupBy[i] = c
+		}
+		for i := range s.OrderBy {
+			c, err := normalizeQualCol(s.OrderBy[i].Col, tblLow, al)
+			if err != nil {
+				return err
+			}
+			s.OrderBy[i].Col = c
+		}
+	case *UpdateStmt:
+		if err := normalizeExprQuals(s.Where, tblLow, ""); err != nil {
+			return err
+		}
+		for _, ex := range s.SetExprs {
+			if err := normalizeScalarQuals(ex, tblLow, ""); err != nil {
+				return err
+			}
+		}
+	case *DeleteStmt:
+		return normalizeExprQuals(s.Where, tblLow, "")
+	case *InsertStmt:
+		return normalizeExprQuals(s.ConflictWhere, tblLow, strings.ToLower(s.Alias))
+	}
+	return nil
 }
 
 func (c *Catalog) execOnTableTx(table string, st any, tx *TxState) (*Result, error) {
@@ -341,6 +515,9 @@ func (c *Catalog) execOnTableTx(table string, st any, tx *TxState) (*Result, err
 	if !ok {
 		return nil, fmt.Errorf("table %q does not exist", table)
 	}
+	if err := normalizeSingleTableStmt(table, st); err != nil {
+		return nil, err
+	}
 	switch s := st.(type) {
 	case *InsertStmt:
 		return c.execInsertTable(mt, s, tx)
@@ -349,7 +526,7 @@ func (c *Catalog) execOnTableTx(table string, st any, tx *TxState) (*Result, err
 	case *DeleteStmt:
 		return c.execDeleteTable(mt, s, tx)
 	case *SelectStmt:
-		return c.execSelectTable(mt, s)
+		return c.execSelectTableTx(mt, s, tx)
 	default:
 		return execOne(mt.target, st)
 	}
@@ -366,6 +543,9 @@ func validateInsertSchema(cols []ColumnDef, s *InsertStmt) error {
 	for rIdx, row := range s.Rows {
 		for cIdx, colName := range s.Cols {
 			if cIdx >= len(row) {
+				continue
+			}
+			if s.RowNulls != nil && rIdx < len(s.RowNulls) && cIdx < len(s.RowNulls[rIdx]) && s.RowNulls[rIdx][cIdx] {
 				continue
 			}
 			typ, ok := colTypes[strings.ToLower(colName)]
@@ -389,6 +569,9 @@ func validateUpdateSchema(cols []ColumnDef, s *UpdateStmt) error {
 		colTypes[strings.ToLower(col.Name)] = strings.ToUpper(col.Type)
 	}
 	for k, v := range s.Sets {
+		if s.SetNulls != nil && s.SetNulls[k] {
+			continue
+		}
 		if s.SetExprs != nil {
 			if ex, hasEx := s.SetExprs[k]; hasEx {
 				if _, isLit := ex.(*scalarLit); !isLit {
@@ -477,7 +660,7 @@ func (c *Catalog) resolveSubqueries(ex Expr, tx *TxState) error {
 			var subRes *Result
 			var err error
 			if len(e.Subquery.Joins) > 0 || e.Subquery.Join != nil {
-				subRes, err = c.execSelectWithJoin(e.Subquery)
+				subRes, err = c.execSelectWithJoinTx(e.Subquery, tx)
 			} else {
 				subRes, err = c.execOnTableTx(e.Subquery.Table, e.Subquery, tx)
 			}
@@ -569,6 +752,10 @@ func extractTableFilter(ex Expr, targetAlias, targetTable string, allowUnqualifi
 }
 
 func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
+	return c.execSelectWithJoinTx(s, nil)
+}
+
+func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, error) {
 	joins := s.Joins
 	if len(joins) == 0 && s.Join != nil {
 		joins = []*JoinClause{s.Join}
@@ -631,6 +818,7 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 			return nil, err
 		}
 	}
+	leftDocs = tx.overlayDocs(leftMT.spec.Name, leftDocs, leftFilter)
 
 	// Build initial joined documents from the left table with alias-prefixed fields
 	joined := make([]segment.Document, len(leftDocs))
@@ -716,6 +904,7 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 				return nil, err
 			}
 		}
+		rightDocs = tx.overlayDocs(rightMT.spec.Name, rightDocs, rightFilter)
 
 		// Determine if we can hash-index on one of the equality columns belonging to rightAlias
 		var rightKey, leftKey string
@@ -803,7 +992,7 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 			matched = matched[s.Offset:]
 		}
 	}
-	if s.Limit > 0 && len(matched) > s.Limit {
+	if s.Limit >= 0 && len(matched) > s.Limit {
 		matched = matched[:s.Limit]
 	}
 
