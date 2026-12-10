@@ -558,4 +558,49 @@ func TestP1MigrationFeatures(t *testing.T) {
 	if err != nil || fmt.Sprint(resDist.Rows[0]["cnt"]) != "2" {
 		t.Fatalf("P1-5 COUNT(DISTINCT) failed: %+v err=%v", resDist, err)
 	}
+
+	// JOIN pre-filter index pushdown on both left WHERE and right ON
+	if _, err := cat.Exec(`
+		CREATE INDEX idx_find_proj ON sast_findings (project_id);
+		CREATE INDEX idx_triage_proj ON sast_triage (project_id);
+	`); err != nil {
+		t.Fatalf("create join indexes: %v", err)
+	}
+	var findVals []string
+	for p := 10; p < 60; p++ {
+		for k := 0; k < 20; k++ {
+			findVals = append(findVals, fmt.Sprintf("(%d, 'fp-%d-%d', 'LOW')", p, p, k))
+		}
+	}
+	if _, err := cat.Exec(`INSERT INTO sast_findings (project_id, fingerprint, sev) VALUES ` + strings.Join(findVals, ",")); err != nil {
+		t.Fatalf("bulk insert findings: %v", err)
+	}
+	if _, err := cat.Exec(`INSERT INTO sast_triage (project_id, fingerprint, status) VALUES (42, 'fp-42-3', 'FIXED'), (99, 'fp-42-3', 'OPEN')`); err != nil {
+		t.Fatalf("insert triage: %v", err)
+	}
+	resPush, err := cat.ExecParams(
+		`SELECT f.fingerprint, COALESCE(t.status, 'NEW') AS status
+		 FROM sast_findings f
+		 LEFT JOIN sast_triage t ON t.project_id = ? AND t.fingerprint = f.fingerprint
+		 WHERE f.project_id = ?
+		 ORDER BY f.fingerprint ASC`,
+		42, 42,
+	)
+	if err != nil || resPush.Count != 20 {
+		t.Fatalf("JOIN pushdown failed: count=%d err=%v", resPush.Count, err)
+	}
+	foundFixed := false
+	for _, r := range resPush.Rows {
+		if r["f.fingerprint"] == "fp-42-3" {
+			if r["status"] != "FIXED" {
+				t.Fatalf("expected fp-42-3 status=FIXED, got %v", r["status"])
+			}
+			foundFixed = true
+		} else if r["status"] != "NEW" {
+			t.Fatalf("expected non-triaged fp status=NEW, got %+v", r)
+		}
+	}
+	if !foundFixed {
+		t.Fatalf("missing fp-42-3 in JOIN pushdown result")
+	}
 }

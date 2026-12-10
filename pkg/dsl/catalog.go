@@ -500,6 +500,74 @@ func (c *Catalog) resolveSubqueries(ex Expr, tx *TxState) error {
 	return nil
 }
 
+func extractTableFilter(ex Expr, targetAlias, targetTable string, allowUnqualified bool, isUniqueLeftCol func(string) bool) Expr {
+	if ex == nil {
+		return nil
+	}
+	aliasPfx := strings.ToLower(targetAlias) + "."
+	tblPfx := strings.ToLower(targetTable) + "."
+	resolveCol := func(col string) (string, bool) {
+		cl := strings.ToLower(col)
+		if targetAlias != "" && strings.HasPrefix(cl, aliasPfx) {
+			return strings.TrimPrefix(cl, aliasPfx), true
+		}
+		if strings.HasPrefix(cl, tblPfx) {
+			return strings.TrimPrefix(cl, tblPfx), true
+		}
+		if allowUnqualified && !strings.Contains(cl, ".") && (isUniqueLeftCol == nil || isUniqueLeftCol(cl)) {
+			return cl, true
+		}
+		return "", false
+	}
+
+	switch e := ex.(type) {
+	case *BinaryExpr:
+		if e.Op == "AND" {
+			l := extractTableFilter(e.Left, targetAlias, targetTable, allowUnqualified, isUniqueLeftCol)
+			r := extractTableFilter(e.Right, targetAlias, targetTable, allowUnqualified, isUniqueLeftCol)
+			if l != nil && r != nil {
+				return &BinaryExpr{Op: "AND", Left: l, Right: r}
+			}
+			if l != nil {
+				return l
+			}
+			return r
+		}
+		return nil
+	case *CompareExpr:
+		if e.ValCol != "" {
+			return nil
+		}
+		if c, ok := resolveCol(e.Col); ok {
+			cp := *e
+			cp.Col = c
+			return &cp
+		}
+	case *InExpr:
+		if e.Subquery != nil {
+			return nil
+		}
+		if c, ok := resolveCol(e.Col); ok {
+			cp := *e
+			cp.Col = c
+			return &cp
+		}
+	case *BetweenExpr:
+		if c, ok := resolveCol(e.Col); ok {
+			cp := *e
+			cp.Col = c
+			return &cp
+		}
+	case *IsNullExpr:
+		if c, ok := resolveCol(e.Col); ok {
+			cp := *e
+			cp.Col = c
+			return &cp
+		}
+	}
+	return nil
+}
+
 func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 	joins := s.Joins
 	if len(joins) == 0 && s.Join != nil {
@@ -507,19 +575,61 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 	}
 	c.mu.RLock()
 	leftMT, okL := c.tables[strings.ToLower(s.Table)]
+	rightMTs := make([]*managedTable, len(joins))
+	for i, jc := range joins {
+		rmt, okR := c.tables[strings.ToLower(jc.Table)]
+		if !okR {
+			c.mu.RUnlock()
+			return nil, fmt.Errorf("table %q does not exist", jc.Table)
+		}
+		rightMTs[i] = rmt
+	}
 	c.mu.RUnlock()
 	if !okL {
 		return nil, fmt.Errorf("table %q does not exist", s.Table)
 	}
 
-	leftDocs, err := leftMT.target.AllDocs()
-	if err != nil {
-		return nil, err
-	}
-
 	leftAlias := s.Alias
 	if leftAlias == "" {
 		leftAlias = strings.ToLower(s.Table)
+	}
+
+	isUniqueLeftCol := func(col string) bool {
+		for _, rmt := range rightMTs {
+			for _, rc := range rmt.spec.Columns {
+				if strings.EqualFold(rc.Name, col) {
+					return false
+				}
+			}
+		}
+		for _, lc := range leftMT.spec.Columns {
+			if strings.EqualFold(lc.Name, col) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Push down single-table WHERE predicates (and secondary index lookups) to the left table before joining.
+	leftFilter := extractTableFilter(s.Where, leftAlias, s.Table, true, isUniqueLeftCol)
+	var leftDocs []segment.Document
+	var err error
+	if leftFilter != nil {
+		cands, cerr := fetchTableCandidates(leftMT, leftFilter)
+		if cerr != nil {
+			return nil, cerr
+		}
+		leftDocs = make([]segment.Document, 0, len(cands))
+		for _, ld := range cands {
+			if evalExpr(ld, leftFilter) {
+				leftDocs = append(leftDocs, ld)
+			}
+		}
+	} else {
+		leftDocs, err = leftMT.target.AllDocs()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Build initial joined documents from the left table with alias-prefixed fields
@@ -579,20 +689,32 @@ func (c *Catalog) execSelectWithJoin(s *SelectStmt) (*Result, error) {
 		return segment.Document{ID: ld.ID, Key: ld.Key, Fields: fields, Payload: ld.Payload}
 	}
 
-	for _, jc := range joins {
-		c.mu.RLock()
-		rightMT, okR := c.tables[strings.ToLower(jc.Table)]
-		c.mu.RUnlock()
-		if !okR {
-			return nil, fmt.Errorf("table %q does not exist", jc.Table)
-		}
-		rightDocs, err := rightMT.target.AllDocs()
-		if err != nil {
-			return nil, err
-		}
+	for jIdx, jc := range joins {
+		rightMT := rightMTs[jIdx]
 		rightAlias := jc.Alias
 		if rightAlias == "" {
 			rightAlias = strings.ToLower(jc.Table)
+		}
+
+		// Push down single-table ON predicates (and secondary index lookups) to the right table before building hash index.
+		rightFilter := extractTableFilter(jc.On, rightAlias, jc.Table, false, nil)
+		var rightDocs []segment.Document
+		if rightFilter != nil {
+			cands, cerr := fetchTableCandidates(rightMT, rightFilter)
+			if cerr != nil {
+				return nil, cerr
+			}
+			rightDocs = make([]segment.Document, 0, len(cands))
+			for _, rd := range cands {
+				if evalExpr(rd, rightFilter) {
+					rightDocs = append(rightDocs, rd)
+				}
+			}
+		} else {
+			rightDocs, err = rightMT.target.AllDocs()
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// Determine if we can hash-index on one of the equality columns belonging to rightAlias
