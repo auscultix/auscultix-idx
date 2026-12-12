@@ -966,7 +966,12 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 
 // fetchTableCandidates returns a superset of the rows matching where, using the secondary indexes when it can.
 func fetchTableCandidates(mt *managedTable, where Expr) ([]segment.Document, error) {
-	if docs, ok, err := mt.indexedCandidates(where); ok || err != nil {
+	return fetchTableCandidatesCols(mt, where, nil)
+}
+
+// fetchTableCandidatesCols is fetchTableCandidates for a caller that reads only cols (nil = whole rows).
+func fetchTableCandidatesCols(mt *managedTable, where Expr, cols []string) ([]segment.Document, error) {
+	if docs, ok, err := mt.indexedCandidatesCols(where, cols); ok || err != nil {
 		return docs, err
 	}
 	return fetchCandidates(mt.target, where)
@@ -1107,6 +1112,7 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 	}
 
 	affected := 0
+	var gone []segment.Document
 	for _, d := range cands {
 		if s.Where != nil && !evalExpr(d, s.Where) {
 			continue
@@ -1120,13 +1126,21 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 			affected++
 			continue
 		}
-		prev := d
-		mt.unindexDocLocked(d)
-		if err := mt.target.Delete(d.ID); err != nil {
-			mt.indexDocLocked(prev)
+		gone = append(gone, d)
+	}
+	if len(gone) > 0 {
+		ids := make([]uint64, len(gone))
+		for i, d := range gone {
+			ids[i] = d.ID
+			mt.unindexDocLocked(d)
+		}
+		if err := mt.target.DeleteMany(ids); err != nil {
+			for _, d := range gone {
+				mt.indexDocLocked(d)
+			}
 			return nil, err
 		}
-		affected++
+		affected += len(gone)
 	}
 	return &Result{Command: "DELETE", Affected: affected}, nil
 }
@@ -1161,7 +1175,8 @@ func (c *Catalog) execSelectTableTx(mt *managedTable, s *SelectStmt, tx *TxState
 		}
 		return projectAndShapeSelect(matched, s, colTypes), nil
 	}
-	if docs, ok, err := mt.indexedCandidates(s.Where); err != nil {
+	cols, _ := selectColumns(s) // nil: whole rows
+	if docs, ok, err := mt.indexedCandidatesCols(s.Where, cols); err != nil {
 		return nil, err
 	} else if ok {
 		matched := docs[:0]

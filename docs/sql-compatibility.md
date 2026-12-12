@@ -39,3 +39,11 @@
 - **UPDATE**: `UPDATE <tbl> SET col = <literal|expr>, ... [WHERE ...]`
 - **DELETE**: `DELETE FROM <tbl> [WHERE ...]`
 - **Transactions**: `BEGIN`, `COMMIT`, `ROLLBACK` (both single-request batches and stateful session-bound transactions). One transaction writes at a time; other writers wait up to `Catalog.BusyTimeout` (default 10s) before getting "database is locked".
+
+## Column storage (hybrid and columnar layouts)
+Each segment stores its fields column by column, after Parquet and ORC:
+- **Pages** of 4096 rows, each with row and null counts and a numeric or text (lower-cased) min/max.
+- **Encodings** before zstd: integers as zig-zag deltas; repetitive text through a sorted per-column dictionary with bit-packed ids; other text length-prefixed. NULL is a per-page bitmap, so `''` stays distinct from `NULL`.
+- **Bloom filter** per column over the lower-cased values (`colmeta.json` holds pages and statistics; `columns.zst` holds chunks, dictionaries and filters).
+- Indexed `SELECT`s and joins that name their columns read only those columns' pages for the matching rows instead of unpacking whole row blocks; aggregates read columns for rows on disk and include rows not yet flushed.
+- Segments written by earlier builds (one zstd frame per column) are still read; the fast paths skip them (they stored `''` as NULL) and compaction rewrites them in the current format.

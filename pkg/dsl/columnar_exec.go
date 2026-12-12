@@ -137,14 +137,15 @@ func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool)
 		}
 	}
 
+	needList := make([]string, 0, len(neededCols))
+	for c := range neededCols {
+		needList = append(needList, c)
+	}
 	for _, seg := range segs {
-		if seg.Cols == nil {
+		// Only exact column data (current format, no values borrowed from the payload):
+		// version 1 stored an empty string as NULL.
+		if !seg.CanProject(needList) {
 			return nil, false
-		}
-		for c := range neededCols {
-			if !seg.Cols.HasColumn(c) {
-				return nil, false
-			}
 		}
 	}
 

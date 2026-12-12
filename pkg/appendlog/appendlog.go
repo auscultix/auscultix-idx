@@ -669,6 +669,29 @@ func hashPartDir(partDir, prevHash string) (string, error) {
 }
 
 // GetMany returns the documents among ids, in ascending ID order.
+// ProjectMany: see store.Store.ProjectMany.
+func (l *Log) ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]segment.Document, 0, len(ids))
+	var need []uint64
+	for _, id := range ids {
+		idx := sort.Search(len(l.memDocs), func(i int) bool { return l.memDocs[i].ID >= id })
+		if idx < len(l.memDocs) && l.memDocs[idx].ID == id {
+			out = append(out, l.memDocs[idx])
+		} else {
+			need = append(need, id)
+		}
+	}
+	found, _, ok, err := segment.Project(l.parts, need, cols)
+	if !ok || err != nil {
+		return nil, false, err
+	}
+	out = append(out, found...)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, true, nil
+}
+
 func (l *Log) GetMany(ids []uint64) ([]segment.Document, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()

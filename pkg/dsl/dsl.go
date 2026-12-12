@@ -35,10 +35,12 @@ type Target interface {
 	Get(id uint64) (*segment.Document, bool, error)
 	GetByKey(key string) (*segment.Document, bool, error)
 	Delete(id uint64) error
+	DeleteMany(ids []uint64) error
 	DeleteByKey(key string) error
 	Search(query string, limit int, loadPayload bool) ([]store.SearchHit, error)
 	AllDocs() ([]segment.Document, error)
 	GetMany(ids []uint64) ([]segment.Document, error)
+	ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool, error)
 	TextIndexed(col string) bool
 	SegmentsSnapshot() ([]*segment.Reader, []segment.Document)
 	Flush() error
@@ -57,13 +59,19 @@ func (m MutableTarget) Get(id uint64) (*segment.Document, bool, error) { return 
 func (m MutableTarget) GetByKey(k string) (*segment.Document, bool, error) {
 	return m.S.GetByKey(k)
 }
-func (m MutableTarget) Delete(id uint64) error     { return m.S.Delete(id) }
+func (m MutableTarget) Delete(id uint64) error { return m.S.Delete(id) }
+func (m MutableTarget) DeleteMany(ids []uint64) error {
+	return m.S.DeleteMany(ids)
+}
 func (m MutableTarget) DeleteByKey(k string) error { return m.S.DeleteByKey(k) }
 func (m MutableTarget) Search(q string, l int, p bool) ([]store.SearchHit, error) {
 	return m.S.Search(q, l, p)
 }
 func (m MutableTarget) AllDocs() ([]segment.Document, error) { return m.S.AllDocs() }
 func (m MutableTarget) TextIndexed(col string) bool          { return m.S.TextIndexed(col) }
+func (m MutableTarget) ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool, error) {
+	return m.S.ProjectMany(ids, cols)
+}
 func (m MutableTarget) GetMany(ids []uint64) ([]segment.Document, error) {
 	return m.S.GetMany(ids)
 }
@@ -85,6 +93,9 @@ func (a AppendTarget) Get(id uint64) (*segment.Document, bool, error) { return a
 func (a AppendTarget) GetByKey(k string) (*segment.Document, bool, error) {
 	return nil, false, fmt.Errorf("append-only store does not support key lookup")
 }
+func (a AppendTarget) DeleteMany(ids []uint64) error {
+	return fmt.Errorf("append-only store is immutable (DELETE not allowed)")
+}
 func (a AppendTarget) Delete(id uint64) error {
 	return fmt.Errorf("append-only store is immutable (DELETE not allowed)")
 }
@@ -96,6 +107,9 @@ func (a AppendTarget) Search(q string, l int, p bool) ([]store.SearchHit, error)
 }
 func (a AppendTarget) AllDocs() ([]segment.Document, error) { return a.L.AllDocs() }
 func (a AppendTarget) TextIndexed(col string) bool          { return a.L.TextIndexed(col) }
+func (a AppendTarget) ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool, error) {
+	return a.L.ProjectMany(ids, cols)
+}
 func (a AppendTarget) GetMany(ids []uint64) ([]segment.Document, error) {
 	return a.L.GetMany(ids)
 }

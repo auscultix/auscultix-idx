@@ -82,13 +82,13 @@ type Reader struct {
 	MinKeyHash uint64
 	MaxKeyHash uint64
 	Dead       map[uint64]bool
-	Cols     *columnar.Reader
-	postF    *os.File
-	docsF    *os.File
-	zstdDec  *zstd.Decoder
-	deadMu   sync.RWMutex
-	refs     atomic.Int32
-	obsolete atomic.Bool
+	Cols       *columnar.Reader
+	postF      *os.File
+	docsF      *os.File
+	zstdDec    *zstd.Decoder
+	deadMu     sync.RWMutex
+	refs       atomic.Int32
+	obsolete   atomic.Bool
 }
 
 func HashKey(key string) uint64 {
@@ -863,6 +863,42 @@ func (r *Reader) HasDoc(docID uint64) bool {
 		return r.Docs[i].DocID >= docID
 	})
 	return idx < len(r.Docs) && r.Docs[idx].DocID == docID
+}
+
+// MarkDeletedMany tombstones every listed docID held by this segment, opening tombstones.bin once.
+func (r *Reader) MarkDeletedMany(docIDs []uint64) error {
+	var buf []byte
+	r.deadMu.Lock()
+	defer r.deadMu.Unlock()
+	var marked []uint64
+	for _, id := range docIDs {
+		if !r.HasDoc(id) || r.Dead[id] {
+			continue
+		}
+		var rec [12]byte
+		binary.LittleEndian.PutUint64(rec[0:8], id)
+		binary.LittleEndian.PutUint32(rec[8:12], crc32.ChecksumIEEE(rec[0:8]))
+		buf = append(buf, rec[:]...)
+		marked = append(marked, id)
+	}
+	if len(buf) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(r.Dir, "tombstones.bin"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(buf)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	for _, id := range marked {
+		r.Dead[id] = true
+	}
+	return nil
 }
 
 // MarkDeleted appends a CRC32-protected tombstone record to tombstones.bin for lazy purge on Compaction.

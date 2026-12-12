@@ -777,6 +777,7 @@ func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, err
 	if len(joins) == 0 && s.Join != nil {
 		joins = []*JoinClause{s.Join}
 	}
+	jcols, _ := joinColumns(s, joins) // nil: whole rows
 	c.mu.RLock()
 	leftMT, okL := c.tables[strings.ToLower(s.Table)]
 	rightMTs := make([]*managedTable, len(joins))
@@ -819,7 +820,7 @@ func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, err
 	var leftDocs []segment.Document
 	var err error
 	if leftFilter != nil {
-		cands, cerr := fetchTableCandidates(leftMT, leftFilter)
+		cands, cerr := fetchTableCandidatesCols(leftMT, leftFilter, jcols)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -829,7 +830,7 @@ func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, err
 				leftDocs = append(leftDocs, ld)
 			}
 		}
-	} else if drove, ok, derr := c.driveLeftFromRight(s, joins, rightMTs, leftMT, leftAlias); derr != nil {
+	} else if drove, ok, derr := c.driveLeftFromRight(s, joins, rightMTs, leftMT, leftAlias, jcols); derr != nil {
 		return nil, derr
 	} else if ok {
 		leftDocs = drove
@@ -932,7 +933,7 @@ func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, err
 			for v := range vals {
 				list = append(list, v)
 			}
-			docs, ok, perr := rightMT.lookupValues(rk, list)
+			docs, ok, perr := rightMT.lookupValuesCols(rk, list, jcols)
 			if perr != nil {
 				return nil, perr
 			}
@@ -942,7 +943,7 @@ func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, err
 		}
 		if probed {
 		} else if rightFilter != nil {
-			cands, cerr := fetchTableCandidates(rightMT, rightFilter)
+			cands, cerr := fetchTableCandidatesCols(rightMT, rightFilter, jcols)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -1115,7 +1116,7 @@ func joinKeys(jc *JoinClause, rightAlias string) (leftKey, rightKey string) {
 
 // driveLeftFromRight: when only the first (inner) joined table is filtered, find its rows first
 // and fetch the left rows through the index on the left join column.
-func (c *Catalog) driveLeftFromRight(s *SelectStmt, joins []*JoinClause, rightMTs []*managedTable, leftMT *managedTable, leftAlias string) ([]segment.Document, bool, error) {
+func (c *Catalog) driveLeftFromRight(s *SelectStmt, joins []*JoinClause, rightMTs []*managedTable, leftMT *managedTable, leftAlias string, jcols []string) ([]segment.Document, bool, error) {
 	if len(joins) == 0 || joins[0].Type == "LEFT" {
 		return nil, false, nil
 	}
@@ -1152,7 +1153,7 @@ func (c *Catalog) driveLeftFromRight(s *SelectStmt, joins []*JoinClause, rightMT
 	if f == nil {
 		return nil, false, nil
 	}
-	rdocs, ok, err := rmt.indexedCandidates(f)
+	rdocs, ok, err := rmt.indexedCandidatesCols(f, jcols)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -1168,7 +1169,7 @@ func (c *Catalog) driveLeftFromRight(s *SelectStmt, joins []*JoinClause, rightMT
 	for v := range vals {
 		list = append(list, v)
 	}
-	return leftMT.lookupValues(lkl, list)
+	return leftMT.lookupValuesCols(lkl, list, jcols)
 }
 
 func docFieldStr(d segment.Document, col string) string {

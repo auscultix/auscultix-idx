@@ -436,6 +436,61 @@ func (s *Store) Delete(docID uint64) error {
 	return s.deleteLocked(docID, "")
 }
 
+// DeleteMany deletes several rows: one WAL write and one tombstone append per segment.
+func (s *Store) DeleteMany(ids []uint64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var buf []byte
+	for _, id := range ids {
+		rec, err := encodeWALRecord(2, segment.Document{ID: id})
+		if err != nil {
+			return err
+		}
+		buf = append(buf, rec...)
+	}
+	if s.walF != nil {
+		if _, err := s.walF.Write(buf); err != nil {
+			return err
+		}
+		if s.opts.SyncPolicy == fsutil.SyncAlways {
+			s.walSyncMu.Lock()
+			err := s.walF.Sync()
+			s.walSyncMu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+	}
+	for _, id := range ids {
+		s.memDead[id] = true
+		if d, ok := s.memDocs[id]; ok {
+			if d.Key != "" {
+				delete(s.memKeys, d.Key)
+			}
+			delete(s.memDocs, id)
+		}
+	}
+	for _, seg := range s.segments {
+		if err := seg.MarkDeletedMany(ids); err != nil {
+			return err
+		}
+	}
+	if s.opts.AutoCompactDeadRatio > 0 && len(s.segments) > 0 {
+		total, dead := 0, 0
+		for _, seg := range s.segments {
+			total += seg.Meta.DocCount
+			dead += seg.DeadCount()
+		}
+		if total > 0 && float64(dead)/float64(total) >= s.opts.AutoCompactDeadRatio {
+			s.TriggerCompact()
+		}
+	}
+	return nil
+}
+
 func (s *Store) deleteLocked(docID uint64, key string) error {
 	if err := s.appendWAL(2, segment.Document{ID: docID, Key: key}); err != nil {
 		return err
@@ -1092,6 +1147,44 @@ func (s *Store) replayWAL(walPath string) error {
 }
 
 // GetMany returns the live documents among ids, in ascending ID order, reading each compressed block once.
+// ProjectMany is GetMany for callers that need only cols: rows in segments are rebuilt from
+// those columns' pages (ID and Fields only). ok=false when a segment cannot, and the caller
+// should use GetMany.
+func (s *Store) ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool, error) {
+	s.mu.RLock()
+	out := make([]segment.Document, 0, len(ids))
+	var need []uint64
+	for _, id := range ids {
+		if s.memDead[id] {
+			continue
+		}
+		if d, ok := s.memDocs[id]; ok {
+			out = append(out, d)
+		} else {
+			need = append(need, id)
+		}
+	}
+	segs := make([]*segment.Reader, 0, len(s.segments))
+	for _, seg := range s.segments {
+		if seg.Acquire() {
+			segs = append(segs, seg)
+		}
+	}
+	s.mu.RUnlock()
+	defer func() {
+		for _, seg := range segs {
+			seg.Release()
+		}
+	}()
+	found, _, ok, err := segment.Project(segs, need, cols)
+	if !ok || err != nil {
+		return nil, false, err
+	}
+	out = append(out, found...)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, true, nil
+}
+
 func (s *Store) GetMany(ids []uint64) ([]segment.Document, error) {
 	s.mu.RLock()
 	out := make([]segment.Document, 0, len(ids))
