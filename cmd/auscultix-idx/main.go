@@ -195,6 +195,7 @@ func main() {
 		maxConns := fs.Int("max-conns", 64, "max concurrent pooled connections")
 		sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "session TTL")
 		stdio := fs.Bool("stdio", false, "answer RPC frames on standard input/output (no network); ends when input closes")
+		monitor := fs.Duration("monitor", 10*time.Second, "sample CPU and memory into the sys_ tables this often (0: off)")
 		_ = fs.Parse(args)
 
 		if *stdio {
@@ -203,6 +204,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, "open:", err)
 				os.Exit(1)
 			}
+			startMonitor(connMgr, *monitor)
 			fmt.Fprintf(os.Stderr, "auscultix-idx serving on standard input/output (catalog=%s)\n", *dbDir)
 			serr := connMgr.ServeStdio(os.Stdin, os.Stdout)
 			if cerr := connMgr.Close(); serr == nil {
@@ -223,6 +225,7 @@ func main() {
 			TLSKeyFile:   *tlsKey,
 		})
 		fatalIf(err)
+		startMonitor(connMgr, *monitor)
 
 		if *rpcAddr != "" {
 			go func() {
@@ -369,5 +372,14 @@ func fatalIf(err error) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
+	}
+}
+
+func startMonitor(c *connector.Connector, every time.Duration) {
+	if every <= 0 {
+		return
+	}
+	if err := c.Catalog().StartMonitor(dsl.MonitorOptions{Interval: every}); err != nil {
+		fmt.Fprintln(os.Stderr, "monitor:", err)
 	}
 }

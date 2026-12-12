@@ -76,6 +76,7 @@ type TxState struct {
 	synthSeq uint64
 	staged   map[string]*tableStage
 	undos    []undoEntry
+	system   bool // may write system tables (the engine's own writes)
 }
 
 func (c *Catalog) NewTxState() *TxState {

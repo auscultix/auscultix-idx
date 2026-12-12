@@ -73,6 +73,8 @@ type Catalog struct {
 	formats      map[string]FormatSpec
 	pipes        map[string]*pipeline
 	matchers     map[string]*matcher
+	monMu        sync.Mutex
+	mon          *monitor
 	analyzers    map[string]tokenizer.Spec
 	txLockMu     sync.Mutex
 	activeWriter *TxState
@@ -158,6 +160,7 @@ func OpenCatalog(dir string) (*Catalog, error) {
 }
 
 func (c *Catalog) Close() error {
+	c.stopMonitor()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, pl := range c.pipes {
@@ -337,6 +340,9 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 	out := make([]*Result, 0, len(stmts))
 
 	execSingle := func(st any) (*Result, error) {
+		if err := refuseSystemWrite(st, tx); err != nil {
+			return nil, err
+		}
 		t0 := time.Now()
 		var res *Result
 		var execErr error

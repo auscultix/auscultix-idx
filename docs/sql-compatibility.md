@@ -159,3 +159,18 @@ CREATE TABLE findings (..., component_id INTEGER,
 ## Talking over standard input/output
 
 `auscultix-idx serve -stdio -db <dir>` answers the framed RPC (see the clients) on its standard input and output, with no network port and no token, and ends when its input closes. Frames are never compressed in this mode, so a client needs no zstd. `clients/python` has `AuscultixPipeClient`, which starts the engine this way. Useful where local TCP connections are unreliable or unwanted (a desktop app that owns its data).
+
+## System tables (monitoring)
+
+Tables whose names start with `sys_` belong to the engine: users read them with SQL, and INSERT, UPDATE, DELETE, CREATE, ALTER, DROP and indexes on them are refused. `serve` fills them every 10 seconds (`-monitor 10s`, `0` turns it off); in Go, `Catalog.StartMonitor`.
+
+| table | content | kept |
+|---|---|---|
+| `sys_tables` | every table now: `rows`, `disk_bytes`, `segments`, `columns`, `indexes`, `system` (1 for sys_ tables) | refreshed each minute and when a table is created or dropped |
+| `sys_table_history` | `name`, `rows`, `disk_bytes` each hour | 365 days |
+| `sys_metrics` | each sample: `cpu_proc`, `cpu_sys` (%), `mem_proc` (bytes), `mem_sys_used`, `mem_sys_total`, `mem_sys_pct`, `heap`, `goroutines` | 24 hours |
+| `sys_metrics_1m`, `sys_metrics_1h` | per minute / hour: `samples`, `cpu_proc_avg`/`_max`, `cpu_sys_avg`/`_max`, `mem_proc_avg`/`_max`, `mem_sys_pct_avg`/`_max`, `mem_sys_total`, `heap_max`, `data_rows`, `data_bytes` (user tables) | 30 days / 365 days |
+
+- `cpu_proc` is the engine's share of the whole machine (all cores = 100); `cpu_sys` is the machine's. `mem_proc` is the engine's resident memory (working set).
+- `t` is milliseconds since 1970 (indexed), `at` the local time as text: `SELECT * FROM sys_metrics WHERE t > ? ORDER BY t`.
+- Readings come from Windows system calls or `/proc` on Linux; elsewhere CPU and memory are 0.

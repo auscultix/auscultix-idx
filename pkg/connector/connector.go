@@ -519,3 +519,6 @@ func (cn *Connection) Close() error {
 	}
 	return nil
 }
+
+// Catalog is the catalog this connector serves.
+func (c *Connector) Catalog() *dsl.Catalog { return c.catalog }
