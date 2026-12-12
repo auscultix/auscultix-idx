@@ -203,6 +203,10 @@ func (c *Catalog) readCheckpoint(name string) uint64 {
 	return n
 }
 
+func writeFileAtomic(path, s string) error {
+	return fsutil.WriteFileAtomic(path, []byte(s), 0644)
+}
+
 func (c *Catalog) writeCheckpoint(name string, id uint64) error {
 	return fsutil.WriteFileAtomic(filepath.Join(c.pipelineDir(), name+".ckpt"), []byte(strconv.FormatUint(id, 10)), 0644)
 }
@@ -607,6 +611,8 @@ func (c *Catalog) execDropObject(s *DropObjectStmt) (*Result, error) {
 			return nil, err
 		}
 		unregisterFormat(c, s.Name)
+	case "MATCHER":
+		return c.dropMatcherLocked(s.Name, s.IfExists)
 	case "PIPELINE":
 		pl, ok := c.pipes[s.Name]
 		if !ok {
@@ -651,6 +657,8 @@ func (c *Catalog) execShowObjects(s *ShowObjectsStmt) (*Result, error) {
 			_, builtin := builtinFormats[n]
 			res.Rows = append(res.Rows, map[string]any{"name": n, "kind": f.Kind, "options": string(opts), "builtin": builtin})
 		}
+	case "MATCHERS":
+		c.showMatchers(res)
 	case "PIPELINES":
 		c.mu.RLock()
 		specs := map[string]PipelineSpec{}

@@ -456,6 +456,8 @@ func (p *parser) parseOne() (any, error) {
 				return p.parseCreateFormat()
 			case "PIPELINE":
 				return p.parseCreatePipeline()
+			case "MATCHER":
+				return p.parseCreateMatcher()
 			}
 		}
 		return p.parseCreateTable()
@@ -463,14 +465,14 @@ func (p *parser) parseOne() (any, error) {
 		return p.parseAlterTable()
 	case "DROP":
 		if p.pos+1 < len(p.toks) {
-			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMAT" || k == "PIPELINE" {
+			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMAT" || k == "PIPELINE" || k == "MATCHER" {
 				return p.parseDropObject()
 			}
 		}
 		return p.parseDropTable()
 	case "SHOW":
 		if p.pos+1 < len(p.toks) {
-			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMATS" || k == "PIPELINES" {
+			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMATS" || k == "PIPELINES" || k == "MATCHERS" {
 				p.next()
 				p.next()
 				return &ShowObjectsStmt{Kind: k}, nil

@@ -41,6 +41,7 @@ type catalogFile struct {
 	Tables    map[string]TableSpec `json:"tables"`
 	Formats   []FormatSpec         `json:"formats,omitempty"`
 	Pipelines []PipelineSpec       `json:"pipelines,omitempty"`
+	Matchers  []MatcherSpec        `json:"matchers,omitempty"`
 }
 
 type managedTable struct {
@@ -66,6 +67,7 @@ type Catalog struct {
 	tables       map[string]*managedTable
 	formats      map[string]FormatSpec
 	pipes        map[string]*pipeline
+	matchers     map[string]*matcher
 	txLockMu     sync.Mutex
 	activeWriter *TxState
 	// BusyTimeout is how long a write waits for another transaction to finish (default 10s).
@@ -84,13 +86,15 @@ func OpenCatalog(dir string) (*Catalog, error) {
 	fsutil.CleanupTempEntries(dir)
 
 	c := &Catalog{
-		dir:     dir,
-		lock:    lock,
-		tables:  map[string]*managedTable{},
-		formats: map[string]FormatSpec{},
-		pipes:   map[string]*pipeline{},
+		dir:      dir,
+		lock:     lock,
+		tables:   map[string]*managedTable{},
+		formats:  map[string]FormatSpec{},
+		pipes:    map[string]*pipeline{},
+		matchers: map[string]*matcher{},
 	}
 	var pipeSpecs []PipelineSpec
+	var matcherSpecs []MatcherSpec
 
 	catPath := filepath.Join(dir, "catalog.json")
 	if raw, err := os.ReadFile(catPath); err == nil {
@@ -114,7 +118,7 @@ func OpenCatalog(dir string) (*Catalog, error) {
 			}
 			c.formats[f.Name] = f
 		}
-		pipeSpecs = cf.Pipelines
+		pipeSpecs, matcherSpecs = cf.Pipelines, cf.Matchers
 	} else if !os.IsNotExist(err) {
 		_ = lock.Release()
 		return nil, err
@@ -131,6 +135,11 @@ func OpenCatalog(dir string) (*Catalog, error) {
 			c.pipes[ps.Name] = &pipeline{spec: ps, c: c, stop: func() {}, status: PipelineStatus{Name: ps.Name, State: "error", LastError: err.Error()}}
 		}
 	}
+	for _, ms := range matcherSpecs {
+		if err := c.startMatcherLocked(ms); err != nil {
+			c.matchers[ms.Name] = &matcher{spec: ms, c: c, stop: func() {}, status: MatcherStatus{Name: ms.Name, State: "error", LastError: err.Error()}}
+		}
+	}
 	return c, nil
 }
 
@@ -142,6 +151,9 @@ func (c *Catalog) Close() error {
 		pl.mu.Lock()
 		pl.status.State = "closed"
 		pl.mu.Unlock()
+	}
+	for _, m := range c.matchers {
+		m.stop()
 	}
 	for name := range c.formats {
 		unregisterFormat(c, name)
@@ -235,6 +247,10 @@ func (c *Catalog) persistLocked() error {
 		cf.Pipelines = append(cf.Pipelines, pl.spec)
 	}
 	sort.Slice(cf.Pipelines, func(i, j int) bool { return cf.Pipelines[i].Name < cf.Pipelines[j].Name })
+	for _, m := range c.matchers {
+		cf.Matchers = append(cf.Matchers, m.spec)
+	}
+	sort.Slice(cf.Matchers, func(i, j int) bool { return cf.Matchers[i].Name < cf.Matchers[j].Name })
 	raw, err := json.MarshalIndent(cf, "", "  ")
 	if err != nil {
 		return err
@@ -315,6 +331,8 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 			res, execErr = c.execCreateFormat(s)
 		case *CreatePipelineStmt:
 			res, execErr = c.execCreatePipeline(s)
+		case *CreateMatcherStmt:
+			res, execErr = c.execCreateMatcher(s)
 		case *DropObjectStmt:
 			res, execErr = c.execDropObject(s)
 		case *ShowObjectsStmt:
@@ -600,9 +618,17 @@ func (c *Catalog) execOnTableTx(table string, st any, tx *TxState) (*Result, err
 	case *InsertStmt:
 		return c.execInsertTable(mt, s, tx)
 	case *UpdateStmt:
-		return c.execUpdateTable(mt, s, tx)
+		res, err := c.execUpdateTable(mt, s, tx)
+		if err == nil && (tx == nil || !tx.IsActive()) {
+			mt.signal()
+		}
+		return res, err
 	case *DeleteStmt:
-		return c.execDeleteTable(mt, s, tx)
+		res, err := c.execDeleteTable(mt, s, tx)
+		if err == nil && (tx == nil || !tx.IsActive()) {
+			mt.signal()
+		}
+		return res, err
 	case *SelectStmt:
 		return c.execSelectTableTx(mt, s, tx)
 	default:
@@ -1319,10 +1345,8 @@ func (c *Catalog) execDropTable(s *DropTableStmt) (*Result, error) {
 		}
 		return nil, fmt.Errorf("table %q does not exist", name)
 	}
-	for _, pl := range c.pipes {
-		if pl.spec.From == name || pl.spec.Into == name {
-			return nil, fmt.Errorf("table %q is used by pipeline %s (DROP PIPELINE first)", name, pl.spec.Name)
-		}
+	if by := c.usedByLocked(name); by != "" {
+		return nil, fmt.Errorf("table %q is used by %s (drop it first)", name, by)
 	}
 	delete(c.tables, name)
 	if err := c.persistLocked(); err != nil {
