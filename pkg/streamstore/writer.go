@@ -88,6 +88,8 @@ type Writer struct {
 
 	joinMu   sync.Mutex // held while parts are joined, and by everything else that deletes parts
 	jenc     *zstd.Encoder
+	sealMu   sync.Mutex
+	senc     *zstd.Encoder
 	joinWake chan struct{}
 	joinDone chan struct{}
 	joinErr  error
@@ -164,6 +166,9 @@ func (w *Writer) load() error {
 	}
 	w.synced = time.Now()
 	if w.jenc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1)); err != nil {
+		return err
+	}
+	if w.senc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1)); err != nil {
 		return err
 	}
 	w.joinWake, w.joinDone = make(chan struct{}, 1), make(chan struct{})
@@ -410,26 +415,55 @@ func (w *Writer) Pending() int {
 // stored row never points at raw data that a crash could lose. Without queued rows nothing is written: after a crash
 // parsing goes on from the last stored checkpoint and makes the same rows again.
 func (w *Writer) Seal(cp Checkpoint) error {
+	s, err := w.Cut(cp)
+	if err != nil || s == nil {
+		return err
+	}
+	return s.Write()
+}
+
+// Sealing is a part cut off but not written yet.
+type Sealing struct {
+	w    *Writer
+	rows []Row
+	cp   Checkpoint
+}
+
+// Cut takes the queued rows with their checkpoint and makes the raw records durable, at once; Write then compresses
+// and stores them, also in another goroutine while more is added. Parts must be written in the order they were cut.
+// Without queued rows it returns nil.
+func (w *Writer) Cut(cp Checkpoint) (*Sealing, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(w.rows) == 0 {
-		return w.flush(false)
+		return nil, w.flush(false)
 	}
 	if err := w.flush(true); err != nil {
-		return err
+		return nil, err
 	}
-	rows := w.rows
-	b := encodePart(rows, cp, w.enc)
-	if err := fsutil.WriteFileAtomic(filepath.Join(w.dir, partName(rows[0].ID, rows[len(rows)-1].ID)), b, 0o644); err != nil {
-		return err
-	}
+	s := &Sealing{w, w.rows, cp}
 	w.rows = nil
+	return s, nil
+}
+
+// Write stores the part.
+func (s *Sealing) Write() error {
+	w := s.w
+	w.sealMu.Lock()
+	b := encodePart(s.rows, s.cp, w.senc)
+	err := fsutil.WriteFileAtomic(filepath.Join(w.dir, partName(s.rows[0].ID, s.rows[len(s.rows)-1].ID)), b, 0o644)
+	w.sealMu.Unlock()
+	if err != nil {
+		return err
+	}
 	select {
 	case w.joinWake <- struct{}{}:
 	default:
 	}
-	err := w.joinErr
+	w.mu.Lock()
+	err = w.joinErr
 	w.joinErr = nil
+	w.mu.Unlock()
 	return err
 }
 
@@ -683,6 +717,11 @@ func (w *Writer) Close() error {
 	}
 	if w.jenc != nil {
 		w.jenc.Close()
+	}
+	if w.senc != nil {
+		w.sealMu.Lock()
+		w.senc.Close()
+		w.sealMu.Unlock()
 	}
 	if w.lock != nil {
 		err = errors.Join(err, w.lock.Release())
