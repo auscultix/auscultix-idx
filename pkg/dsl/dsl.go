@@ -391,7 +391,7 @@ func execSelectWithTypes(target Target, s *SelectStmt, colTypes map[string]strin
 		rows = aggregateDocs(matched, s, colTypes)
 	} else {
 		if len(s.OrderBy) > 0 {
-			sortDocs(matched, s.OrderBy)
+			sortDocs(matched, s.OrderBy, colTypes)
 		}
 		if s.Offset > 0 {
 			if s.Offset >= len(matched) {
@@ -770,16 +770,27 @@ func matchLike(s, pat string) bool {
 	return pi == len(pat)
 }
 
-func sortDocs(docs []segment.Document, order []OrderItem) {
-	sort.Slice(docs, func(i, j int) bool {
-		for _, o := range order {
-			va, _ := docField(docs[i], o.Col)
-			vb, _ := docField(docs[j], o.Col)
-			if o.NoCase {
-				va = strings.ToLower(va)
-				vb = strings.ToLower(vb)
-			}
-			cmp := compareValues(va, vb)
+// sortDocs orders rows as SQLite does: NULL first, numbers before text, text byte by byte
+// (case matters unless COLLATE NOCASE), values read with the column's type; ties keep row order.
+func sortDocs(docs []segment.Document, order []OrderItem, colTypes ...map[string]string) {
+	affs := make([]byte, len(order))
+	for k, o := range order {
+		typ := ""
+		if len(colTypes) > 0 {
+			typ = colTypes[0][strings.ToLower(o.Col)]
+		}
+		affs[k] = affinityOf(typ)
+	}
+	val := func(d segment.Document, k int) gval {
+		v, ok := docField(d, order[k].Col)
+		if !ok {
+			return gNullVal
+		}
+		return fromStored(v, affs[k])
+	}
+	sort.SliceStable(docs, func(i, j int) bool {
+		for k, o := range order {
+			cmp := gorder(val(docs[i], k), val(docs[j], k), o.NoCase)
 			if cmp != 0 {
 				if o.Desc {
 					return cmp > 0

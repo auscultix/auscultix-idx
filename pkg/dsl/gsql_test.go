@@ -259,3 +259,17 @@ func TestAlterColumns(t *testing.T) {
 		}
 	}
 }
+
+func TestFastOrderLikeSQLite(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE names (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, v INTEGER)`)
+	mustExec(t, cat, `INSERT INTO names (name, v) VALUES ('beta', 10), ('Alpha', 9), (NULL, 2), ('alpha', 100), ('10', 1), ('9', NULL), ('Beta', 10)`)
+	// text byte by byte: digits < upper case < lower case; NULL first; ties keep row order
+	expectRows(t, cat, `SELECT id FROM names ORDER BY name`, nil, nil,
+		[][]any{{int64(3)}, {int64(5)}, {int64(6)}, {int64(2)}, {int64(7)}, {int64(4)}, {int64(1)}})
+	expectRows(t, cat, `SELECT id FROM names ORDER BY name COLLATE NOCASE`, nil, nil,
+		[][]any{{int64(3)}, {int64(5)}, {int64(6)}, {int64(2)}, {int64(4)}, {int64(1)}, {int64(7)}})
+	// numbers as numbers, NULL first, DESC
+	expectRows(t, cat, `SELECT id FROM names ORDER BY v DESC, id`, nil, nil,
+		[][]any{{int64(4)}, {int64(1)}, {int64(7)}, {int64(2)}, {int64(3)}, {int64(5)}, {int64(6)}})
+}

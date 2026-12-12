@@ -1331,7 +1331,7 @@ func projectAndShapeSelect(matched []segment.Document, s *SelectStmt, colTypes m
 		rows = aggregateDocs(matched, s, colTypes)
 	} else {
 		if len(s.OrderBy) > 0 {
-			sortDocs(matched, s.OrderBy)
+			sortDocs(matched, s.OrderBy, colTypes)
 		}
 		if s.Offset > 0 {
 			if s.Offset >= len(matched) {
