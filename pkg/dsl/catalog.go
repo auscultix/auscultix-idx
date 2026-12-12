@@ -50,6 +50,21 @@ type catalogFile struct {
 	Analyzers []tokenizer.Spec     `json:"analyzers,omitempty"`
 }
 
+// pseudo names the engine's own document part a column refers to ("key", "payload") or returns
+// "" when the table declares a column of that name itself, so it is stored as an ordinary column.
+func (mt *managedTable) pseudo(col string) string {
+	cl := strings.ToLower(col)
+	if cl != "key" && cl != "payload" {
+		return col
+	}
+	for _, c := range mt.spec.Columns {
+		if strings.EqualFold(c.Name, cl) {
+			return ""
+		}
+	}
+	return col
+}
+
 type managedTable struct {
 	spec      TableSpec
 	target    Target
@@ -404,8 +419,16 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 				res, execErr = c.execOnTableTx(s.Table, s, tx)
 			}
 		case *InsertStmt:
+			if strings.EqualFold(s.Table, sequenceName) {
+				res, execErr = c.execSequenceWrite(s)
+				break
+			}
 			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		case *UpdateStmt:
+			if strings.EqualFold(s.Table, sequenceName) {
+				res, execErr = c.execSequenceWrite(s)
+				break
+			}
 			if err := c.resolveSubqueries(s.Where, tx); err != nil {
 				return nil, err
 			}
@@ -1355,9 +1378,13 @@ func docFieldStr(d segment.Document, col string) string {
 	switch cl {
 	case "doc_id":
 		return strconv.FormatUint(d.ID, 10)
-	case "key":
-		return d.Key
-	case "payload":
+	case "key", "payload":
+		if v, ok := d.Fields[cl]; ok { // a declared column of that name
+			return v
+		}
+		if cl == "key" {
+			return d.Key
+		}
 		return string(d.Payload)
 	}
 	if v, ok := d.Fields[cl]; ok {

@@ -269,20 +269,22 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 			continue
 		}
 		mt.idxMu.Lock()
-		for _, delID := range ent.Deletes {
-			cur, found, gerr := mt.target.Get(delID)
+		if len(ent.Deletes) > 0 { // one read and one delete write for the whole set
+			cur, gerr := mt.target.GetMany(ent.Deletes)
 			if gerr != nil {
 				mt.idxMu.Unlock()
 				return total, gerr
 			}
-			if found && cur != nil {
-				mt.unindexDocLocked(*cur)
-				if err := mt.target.Delete(delID); err != nil {
-					mt.idxMu.Unlock()
-					return total, err
-				}
-				total++
+			ids := make([]uint64, 0, len(cur))
+			for _, d := range cur {
+				mt.unindexDocLocked(d)
+				ids = append(ids, d.ID)
 			}
+			if err := mt.target.DeleteMany(ids); err != nil {
+				mt.idxMu.Unlock()
+				return total, err
+			}
+			total += len(ids)
 		}
 
 		hasConstraints := len(mt.constraintListLocked()) > 0
@@ -811,7 +813,7 @@ func (c *Catalog) execInsertRows(mt *managedTable, s *InsertStmt, tx *TxState) (
 			if isNull {
 				continue
 			}
-			switch col {
+			switch mt.pseudo(col) {
 			case "key":
 				key = vals[i]
 			case "payload":
@@ -977,7 +979,7 @@ func (c *Catalog) execInsertRows(mt *managedTable, s *InsertStmt, tx *TxState) (
 							isNull = true
 						}
 					}
-					switch k {
+					switch mt.pseudo(k) {
 					case "key":
 						newKey = val
 					case "payload":
@@ -1076,6 +1078,9 @@ func fetchTableCandidatesCols(mt *managedTable, where Expr, cols []string) ([]se
 	if docs, ok, err := mt.indexedCandidatesCols(where, cols); ok || err != nil {
 		return docs, err
 	}
+	if ce, ok := where.(*CompareExpr); ok && ce.Op == "=" && mt.pseudo(ce.Col) != ce.Col {
+		return fetchCandidates(mt.target, nil) // a declared column named key: not the store's lookup key
+	}
 	return fetchCandidates(mt.target, where)
 }
 
@@ -1147,7 +1152,7 @@ func (c *Catalog) execUpdateRows(mt *managedTable, s *UpdateStmt, tx *TxState) (
 					}
 				}
 			}
-			switch k {
+			switch mt.pseudo(k) {
 			case "key":
 				newKey = v
 			case "payload":
@@ -1314,6 +1319,9 @@ func (c *Catalog) execSelectTableTx(mt *managedTable, s *SelectStmt, tx *TxState
 			}
 		}
 		return projectAndShapeSelect(matched, s, colTypes), nil
+	}
+	if mt.pseudo("key") == "" {
+		return execSelectWithTypes(declaredKey{mt.target}, s, colTypes)
 	}
 	return execSelectWithTypes(mt.target, s, colTypes)
 }

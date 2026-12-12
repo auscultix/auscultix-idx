@@ -1,6 +1,7 @@
 package dsl
 
 import (
+	"encoding/base64"
 	"fmt"
 	"reflect"
 	"strings"
@@ -272,4 +273,55 @@ func TestFastOrderLikeSQLite(t *testing.T) {
 	// numbers as numbers, NULL first, DESC
 	expectRows(t, cat, `SELECT id FROM names ORDER BY v DESC, id`, nil, nil,
 		[][]any{{int64(4)}, {int64(1)}, {int64(7)}, {int64(2)}, {int64(3)}, {int64(5)}, {int64(6)}})
+}
+
+func TestDeclaredKeyColumn(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE seen (rid INTEGER NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (rid, name, key)) WITHOUT ROWID`)
+	mustExec(t, cat, `INSERT INTO seen(rid,name,key,n) VALUES (1,'a','k1',1),(1,'a','k2',5),(2,'b','',3)`)
+	expectRows(t, cat, `SELECT key, n FROM seen WHERE key='k2'`, nil, nil, [][]any{{"k2", int64(5)}})
+	expectRows(t, cat, `SELECT count(*) FROM seen WHERE key=''`, nil, nil, [][]any{{int64(1)}})
+	mustExec(t, cat, `UPDATE seen SET n=n+1 WHERE rid=1 AND name='a' AND key='k1'`)
+	mustExec(t, cat, `INSERT INTO seen(rid,name,key,n) VALUES (1,'a','k2',10) ON CONFLICT(rid,name,key) DO UPDATE SET n=n+excluded.n`)
+	expectRows(t, cat, `SELECT key, n FROM seen ORDER BY key`, nil, nil, [][]any{{"", int64(3)}, {"k1", int64(2)}, {"k2", int64(15)}})
+	if _, err := cat.Exec(`INSERT INTO seen(rid,name,key,n) VALUES (1,'a','k1',9)`); err == nil {
+		t.Fatal("duplicate primary key accepted")
+	}
+	expectRows(t, cat, `SELECT key, sum(n) FROM seen GROUP BY key ORDER BY key`, nil, nil, [][]any{{"", int64(3)}, {"k1", int64(2)}, {"k2", int64(15)}})
+}
+
+func TestBlobText(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE raw (id INTEGER PRIMARY KEY AUTOINCREMENT, kind INTEGER, data BLOB NOT NULL)`)
+	b := BlobTextPrefix + base64.StdEncoding.EncodeToString([]byte{0, 1, 2, 0xff, 'x'})
+	mustExec(t, cat, `INSERT INTO raw(kind, data) VALUES (0, ?), (0, ?), (1, 'abc')`, b, BlobTextPrefix)
+	expectRows(t, cat, `SELECT id, length(data) n FROM raw ORDER BY id`, nil, nil, [][]any{{int64(1), int64(5)}, {int64(2), int64(0)}, {int64(3), int64(3)}})
+	expectRows(t, cat, `SELECT count(*) n, COALESCE(sum(length(data)),0) b FROM raw WHERE kind=0`, nil, nil, [][]any{{int64(2), int64(5)}})
+	expectRows(t, cat, `SELECT typeof(data) FROM raw ORDER BY id`, nil, nil, [][]any{{"blob"}, {"blob"}, {"text"}})
+}
+
+func TestScalarItemTypes(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE raw (id INTEGER PRIMARY KEY AUTOINCREMENT, kind INTEGER, data BLOB NOT NULL)`)
+	mustExec(t, cat, `INSERT INTO raw(kind, data) VALUES (0, 'abcd'), (1, 'xy')`)
+	expectRows(t, cat, `SELECT id, kind, length(data) n FROM raw WHERE id<=? ORDER BY id`, []any{int64(9)}, []string{"id", "kind", "n"},
+		[][]any{{int64(1), int64(0), int64(4)}, {int64(2), int64(1), int64(2)}})
+}
+
+func TestSequence(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE raw (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`)
+	mustExec(t, cat, `CREATE TABLE plain (id INTEGER PRIMARY KEY, v TEXT)`)
+	expectRows(t, cat, `SELECT name, seq FROM sqlite_sequence WHERE name IN ('raw', 'plain')`, nil, nil, nil)
+	mustExec(t, cat, `INSERT INTO raw(v) VALUES ('a'), ('b')`)
+	expectRows(t, cat, `SELECT name, seq FROM sqlite_sequence WHERE name IN ('raw', 'plain')`, nil, nil, [][]any{{"raw", int64(2)}})
+	// a copy from SQLite carries the last number handed out, above the rows that are left
+	mustExec(t, cat, `INSERT INTO sqlite_sequence(name, seq) VALUES ('raw', 100)`)
+	mustExec(t, cat, `INSERT INTO raw(v) VALUES ('c')`)
+	expectRows(t, cat, `SELECT max(id) FROM raw`, nil, nil, [][]any{{int64(101)}})
+	mustExec(t, cat, `UPDATE sqlite_sequence SET seq = ? WHERE name = ?`, int64(500), "raw")
+	mustExec(t, cat, `UPDATE sqlite_sequence SET seq = 7 WHERE name = 'raw'`) // never lowers
+	mustExec(t, cat, `INSERT INTO raw(v) VALUES ('d')`)
+	expectRows(t, cat, `SELECT id FROM raw WHERE v='d'`, nil, nil, [][]any{{int64(501)}})
+	expectRows(t, cat, `SELECT seq FROM sqlite_sequence WHERE name='raw'`, nil, nil, [][]any{{int64(501)}})
 }

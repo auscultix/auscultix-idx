@@ -87,7 +87,7 @@ type gSelect struct {
 func needsGeneral(st any) bool {
 	if s, ok := st.(*SelectStmt); ok {
 		switch strings.ToLower(s.Table) {
-		case "sqlite_master", "sqlite_schema", "sqlite_temp_master":
+		case "sqlite_master", "sqlite_schema", "sqlite_temp_master", sequenceName:
 			return true
 		}
 		if forceGeneralSelect {

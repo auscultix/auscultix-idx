@@ -142,6 +142,38 @@ type SelectItem struct {
 	Expr     ScalarExpr
 }
 
+// hasScalarItem: a result column computes LENGTH, which the fast path returns as text. JSON
+// functions stay on the fast path, which keeps nested JSON values as JSON.
+func hasScalarItem(s *SelectStmt) bool {
+	found := false
+	for _, it := range s.Items {
+		if it.Expr != nil {
+			if scalarUses(it.Expr, func(n string) bool { return jsonFuncs[n] }) {
+				return false
+			}
+			found = found || scalarUses(it.Expr, func(n string) bool { return n == "LENGTH" })
+		}
+	}
+	return found
+}
+
+func scalarUses(e ScalarExpr, match func(string) bool) bool {
+	switch x := e.(type) {
+	case *scalarFunc:
+		if match(strings.ToUpper(x.name)) {
+			return true
+		}
+		for _, a := range x.args {
+			if scalarUses(a, match) {
+				return true
+			}
+		}
+	case *scalarBin:
+		return scalarUses(x.left, match) || scalarUses(x.right, match)
+	}
+	return false
+}
+
 type OrderItem struct {
 	Col    string
 	Desc   bool
@@ -405,8 +437,9 @@ func parseStatementsParams(sql string, params []any) ([]any, error) {
 		if ct, ok := stmt.(*CreateTableStmt); ok && err == nil {
 			ct.SQL = p.srcText(start, p.pos)
 		}
-		if sel, ok := stmt.(*SelectStmt); ok && err == nil && (len(sel.Joins) > 0 || sel.Join != nil || len(sel.GroupBy) > 0 || sel.Having != nil) {
-			// keep a general reading too: SQLite results for joins and groups (see preferGeneral)
+		if sel, ok := stmt.(*SelectStmt); ok && err == nil && (len(sel.Joins) > 0 || sel.Join != nil || len(sel.GroupBy) > 0 || sel.Having != nil || hasScalarItem(sel)) {
+			// keep a general reading too: SQLite results for joins, groups and functions of a
+			// column such as length(data), typed as SQLite types them (see preferGeneral)
 			end := p.pos
 			p.pos = start
 			if g, gerr := p.parseGeneral(); gerr == nil {

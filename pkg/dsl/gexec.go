@@ -212,6 +212,11 @@ func (x *gexec) table(name string) (*gtable, error) {
 		x.tables[name] = t
 		return t, nil
 	}
+	if name == sequenceName {
+		t := x.sequenceTable()
+		x.tables[name] = t
+		return t, nil
+	}
 	mt, err := x.managed(name)
 	if err != nil {
 		return nil, err

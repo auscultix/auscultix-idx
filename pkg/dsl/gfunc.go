@@ -130,6 +130,9 @@ func callScalar(name string, a []gval, nocase bool, e *genv) (gval, error) {
 		case gNull:
 			return v, nil
 		case gText:
+			if n, ok := blobLen(v.s); ok {
+				return gint(int64(n)), nil
+			}
 			return gint(int64(utf8.RuneCountInString(v.s))), nil
 		}
 		return gint(int64(len(v.text()))), nil
@@ -235,6 +238,9 @@ func callScalar(name string, a []gval, nocase bool, e *genv) (gval, error) {
 		case gReal:
 			return gtext("real"), nil
 		case gText:
+			if _, ok := blobLen(arg(0).s); ok {
+				return gtext("blob"), nil
+			}
 			return gtext("text"), nil
 		}
 		return gtext("null"), nil

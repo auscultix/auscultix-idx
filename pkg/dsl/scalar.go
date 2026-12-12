@@ -137,6 +137,9 @@ func (e *scalarFunc) Eval(d segment.Document) (string, bool) {
 		if isNull {
 			return "", true
 		}
+		if n, ok := blobLen(v); ok {
+			return strconv.Itoa(n), false
+		}
 		return strconv.Itoa(len([]rune(v))), false
 	case "SUBSTR", "SUBSTRING":
 		if len(e.args) < 2 {

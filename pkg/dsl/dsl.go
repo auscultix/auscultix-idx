@@ -425,13 +425,17 @@ func execSelectWithTypes(target Target, s *SelectStmt, colTypes map[string]strin
 	}, nil
 }
 
+// declaredKey marks a table that declares its own column named key: WHERE key = … is then an
+// ordinary column test, not a lookup by the store's document key.
+type declaredKey struct{ Target }
+
 func fetchCandidates(target Target, where Expr) ([]segment.Document, error) {
 	return fetchCandidatesLimit(target, where, -1)
 }
 
 func fetchCandidatesLimit(target Target, where Expr, limit int) ([]segment.Document, error) {
 	if ce, ok := where.(*CompareExpr); ok && ce.Op == "=" {
-		if ce.Col == "key" && !target.IsAppendOnly() {
+		if _, own := target.(declaredKey); ce.Col == "key" && !own && !target.IsAppendOnly() {
 			d, found, err := target.GetByKey(ce.Val)
 			if err != nil || !found {
 				return nil, err
@@ -599,9 +603,13 @@ func docField(d segment.Document, col string) (string, bool) {
 	switch col {
 	case "doc_id":
 		return strconv.FormatUint(d.ID, 10), true
-	case "key":
-		return d.Key, d.Key != ""
-	case "payload":
+	case "key", "payload":
+		if v, ok := d.Fields[col]; ok { // a declared column of that name
+			return v, true
+		}
+		if col == "key" {
+			return d.Key, d.Key != ""
+		}
 		return string(d.Payload), d.Payload != nil
 	default:
 		if d.Fields != nil {
