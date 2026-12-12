@@ -267,7 +267,7 @@ func TestSQLSchemaAlterTxAndJoin(t *testing.T) {
 
 	// 3. INNER JOIN & LEFT JOIN
 	innerRes, err := cat.Exec(`SELECT p.pkg, a.cve FROM pkgs p INNER JOIN advisories a ON p.pkg = a.pkg`)
-	if err != nil || innerRes.Count != 1 || innerRes.Rows[0]["a.cve"] != "CVE-2021-44228" {
+	if err != nil || innerRes.Count != 1 || innerRes.Rows[0]["cve"] != "CVE-2021-44228" {
 		t.Fatalf("unexpected INNER JOIN result: %+v err=%v", innerRes, err)
 	}
 	leftRes, err := cat.Exec(`SELECT p.pkg, a.cve FROM pkgs p LEFT JOIN advisories a ON p.pkg = a.pkg`)
@@ -591,7 +591,7 @@ func TestP1MigrationFeatures(t *testing.T) {
 	}
 	foundFixed := false
 	for _, r := range resPush.Rows {
-		if r["f.fingerprint"] == "fp-42-3" {
+		if r["fingerprint"] == "fp-42-3" {
 			if r["status"] != "FIXED" {
 				t.Fatalf("expected fp-42-3 status=FIXED, got %v", r["status"])
 			}

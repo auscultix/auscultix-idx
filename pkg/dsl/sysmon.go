@@ -380,6 +380,12 @@ func refuseSystemWrite(st any, tx *TxState) error {
 		table, what = s.Table, "ALTER TABLE"
 	case *DropTableStmt:
 		table, what = s.Table, "DROP TABLE"
+	case *GenInsertStmt:
+		table, what = s.Table, "INSERT INTO"
+	case *GenUpdateStmt:
+		table, what = s.Table, "UPDATE"
+	case *GenDeleteStmt:
+		table, what = s.Table, "DELETE FROM"
 	}
 	if table != "" && IsSystemTable(table) {
 		return fmt.Errorf("%s %s: tables named sys_... belong to the engine and are read-only", what, strings.ToLower(table))

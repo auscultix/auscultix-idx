@@ -27,6 +27,8 @@ type Result struct {
 	Verified     *bool            `json:"verified,omitempty"`
 	Stats        *store.Stats     `json:"stats,omitempty"`
 	Rows         []map[string]any `json:"rows,omitempty"`
+	// Columns names the result columns in order (general executor); a repeated name gets ":n"
+	Columns []string `json:"columns,omitempty"`
 }
 
 // Target abstracts Mutable (*store.Store) and Append-Only (*appendlog.Log) engines.
@@ -357,7 +359,7 @@ func execSelectWithTypes(target Target, s *SelectStmt, colTypes map[string]strin
 	}
 
 	if hasAgg {
-		if colRows, ok := tryAggregateColumnar(target, s); ok {
+		if colRows, ok := tryAggregateColumnar(target, s, colTypes); ok {
 			return &Result{
 				Command: "SELECT",
 				Count:   len(colRows),
@@ -386,7 +388,7 @@ func execSelectWithTypes(target Target, s *SelectStmt, colTypes map[string]strin
 
 	var rows []map[string]any
 	if hasAgg {
-		rows = aggregateDocs(matched, s)
+		rows = aggregateDocs(matched, s, colTypes)
 	} else {
 		if len(s.OrderBy) > 0 {
 			sortDocs(matched, s.OrderBy)
@@ -640,6 +642,9 @@ func evalExpr(d segment.Document, ex Expr) bool {
 			return ok
 		}
 		return !ok
+	case *docIDSet:
+		_, hit := e.ids[d.ID]
+		return hit
 	case *InExpr:
 		val, ok := docField(d, e.Col)
 		hit := false
@@ -833,6 +838,8 @@ func projectDoc(d *segment.Document, items []SelectItem, colTypes map[string]str
 			v, isNull := it.Expr.Eval(*d)
 			if isNull {
 				row[name] = nil
+			} else if lit, ok := it.Expr.(*scalarLit); ok && lit.isNum {
+				row[name] = fromStored(v, affNum).out() // SELECT 1 gives a number, as in SQLite
 			} else {
 				row[name] = v
 			}
@@ -850,7 +857,8 @@ func projectDoc(d *segment.Document, items []SelectItem, colTypes map[string]str
 	return row
 }
 
-func aggregateDocs(docs []segment.Document, s *SelectStmt) []map[string]any {
+// colTypes, when given, types MIN / MAX results by their column (SELECT max(id) gives a number).
+func aggregateDocs(docs []segment.Document, s *SelectStmt, colTypes ...map[string]string) []map[string]any {
 	type group struct {
 		keyVals map[string]string
 		docs    []segment.Document
@@ -899,6 +907,9 @@ func aggregateDocs(docs []segment.Document, s *SelectStmt) []map[string]any {
 				continue
 			}
 			row[outKey] = computeAgg(it.Func, it.Col, it.Distinct, g.docs)
+			if v, ok := row[outKey].(string); ok && len(colTypes) > 0 && (strings.EqualFold(it.Func, "MIN") || strings.EqualFold(it.Func, "MAX")) {
+				row[outKey] = castFieldValue(v, colTypes[0][it.Col])
+			}
 		}
 		if s.Having != nil && !evalGroupHaving(row, s.Having) {
 			continue

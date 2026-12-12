@@ -23,8 +23,9 @@ import (
 
 type TableSpec struct {
 	Name       string      `json:"name"`
-	Mode       string      `json:"mode"`   // "mutable" | "append_only"
-	Layout     string      `json:"layout"` // "hybrid" | "row" | "columnar"
+	SQL        string      `json:"sql,omitempty"` // CREATE TABLE as written, kept for sqlite_master
+	Mode       string      `json:"mode"`          // "mutable" | "append_only"
+	Layout     string      `json:"layout"`        // "hybrid" | "row" | "columnar"
 	Sync       string      `json:"sync,omitempty"`
 	Columns    []ColumnDef `json:"columns,omitempty"`
 	AutoIncCol string      `json:"autoIncCol,omitempty"`
@@ -353,6 +354,11 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 			res, execErr = c.execCreateIndex(s)
 		case *AlterTableStmt:
 			res, execErr = c.execAlterTable(s)
+			if execErr == nil && s.Column.HasDefault && !strings.HasPrefix(s.Column.Default, "CURRENT_") {
+				// rows written before the column existed read its default, as in SQLite
+				_, execErr = c.execOnTableTx(s.Table, &UpdateStmt{Table: s.Table,
+					Sets: map[string]string{s.Column.Name: s.Column.Default}, SetNulls: map[string]bool{}}, tx)
+			}
 		case *DropTableStmt:
 			res, execErr = c.execDropTable(s)
 		case *CreateFormatStmt:
@@ -374,9 +380,20 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 		case *BackupStmt:
 			res, execErr = c.execBackup(s)
 		case *SelectStmt:
+			if s.gen != nil && c.preferGeneral(s) {
+				if gres, gerr := c.execGenSelect(&GenSelectStmt{sel: s.gen}, tx); gerr == nil {
+					res = gres
+					break
+				} // engine-only columns (payload, parsed fields): the fast path knows them
+			}
 			if err := c.resolveSubqueries(s.Where, tx); err != nil {
 				return nil, err
 			}
+			defer func(s *SelectStmt) {
+				if res != nil && res.Columns == nil {
+					res.Columns = c.fastColumns(s)
+				}
+			}(s)
 			if len(s.Joins) > 0 || s.Join != nil {
 				res, execErr = c.execSelectWithJoinTx(s, tx)
 			} else {
@@ -389,20 +406,40 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 				return nil, err
 			}
 			res, execErr = c.execOnTableTx(s.Table, s, tx)
-		case *DeleteStmt:
-			if err := c.resolveSubqueries(s.Where, tx); err != nil {
+		case *GenSelectStmt:
+			res, execErr = c.execGenSelect(s, tx)
+		case *PragmaStmt:
+			res, execErr = c.execPragma(s, tx)
+		case *GenInsertStmt:
+			res, execErr = c.execGenInsert(s, tx)
+		case *GenUpdateStmt:
+			res, execErr = c.execGenUpdate(s, tx)
+		case *GenDeleteStmt, *DeleteStmt:
+			var ds *DeleteStmt
+			if g, ok := st.(*GenDeleteStmt); ok {
+				if ds, execErr = c.genDelete(g, tx); execErr != nil {
+					return nil, execErr
+				}
+				if ds == nil {
+					res = &Result{Command: "DELETE"}
+					break
+				}
+			} else {
+				ds = st.(*DeleteStmt)
+			}
+			if err := c.resolveSubqueries(ds.Where, tx); err != nil {
 				return nil, err
 			}
-			if !tx.IsActive() && c.hasReferencing(s.Table) { // foreign keys: all or nothing
+			if !tx.IsActive() && c.hasReferencing(ds.Table) { // foreign keys: all or nothing
 				tx.begin()
-				res, execErr = c.execOnTableTx(s.Table, s, tx)
+				res, execErr = c.execOnTableTx(ds.Table, ds, tx)
 				if execErr != nil {
 					_ = c.rollbackTx(tx)
 				} else if _, err := c.commitTx(tx); err != nil {
 					execErr = err
 				}
 			} else {
-				res, execErr = c.execOnTableTx(s.Table, s, tx)
+				res, execErr = c.execOnTableTx(ds.Table, ds, tx)
 			}
 		case *SimpleStmt:
 			res, execErr = c.execOnTableTx(s.Table, s, tx)
@@ -774,8 +811,13 @@ func (c *Catalog) execAlterTable(s *AlterTableStmt) (*Result, error) {
 		}
 	}
 	mt.spec.Columns = append(mt.spec.Columns, s.Column)
+	prevSQL := mt.spec.SQL
+	if i := strings.LastIndex(prevSQL, ")"); i > 0 && s.ColSQL != "" { // as SQLite does
+		mt.spec.SQL = strings.TrimRight(prevSQL[:i], " \t\r\n") + ", " + s.ColSQL + prevSQL[i:]
+	}
 	if err := c.persistLocked(); err != nil {
 		mt.spec.Columns = mt.spec.Columns[:len(mt.spec.Columns)-1]
+		mt.spec.SQL = prevSQL
 		return nil, err
 	}
 	return &Result{
@@ -1330,6 +1372,7 @@ func (c *Catalog) execCreateTable(s *CreateTableStmt) (*Result, error) {
 	}
 
 	spec := TableSpec{
+		SQL:        s.SQL,
 		Name:       name,
 		Mode:       s.Mode,
 		Layout:     s.Layout,

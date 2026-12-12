@@ -107,7 +107,7 @@ type aggAccum struct {
 	maxVal  map[string]string
 }
 
-func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool) {
+func tryAggregateColumnar(target Target, s *SelectStmt, colTypes ...map[string]string) ([]map[string]any, bool) {
 	segs, memDocs := target.SegmentsSnapshot()
 	defer func() {
 		for _, seg := range segs {
@@ -279,10 +279,19 @@ func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool)
 				} else {
 					row[outKey] = math.Round((acc.sum[it.Col]/float64(acc.numCnt[it.Col]))*1000) / 1000
 				}
-			case "MIN":
-				row[outKey] = acc.minVal[it.Col]
-			case "MAX":
-				row[outKey] = acc.maxVal[it.Col]
+			case "MIN", "MAX":
+				v, ok := acc.minVal[it.Col]
+				if it.Func == "MAX" {
+					v, ok = acc.maxVal[it.Col]
+				}
+				switch {
+				case !ok:
+					row[outKey] = nil
+				case len(colTypes) > 0:
+					row[outKey] = castFieldValue(v, colTypes[0][it.Col]) // as the row path
+				default:
+					row[outKey] = v
+				}
 			}
 		}
 		if s.Having != nil && !evalGroupHaving(row, s.Having) {

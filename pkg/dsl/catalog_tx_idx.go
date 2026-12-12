@@ -761,6 +761,9 @@ func (c *Catalog) execCreateUniqueIndex(mt *managedTable, s *CreateIndexStmt) (*
 // execInsertTable writes the rows without waiting for the disk and then syncs once, so a
 // multi-row INSERT costs one fsync instead of one per row.
 func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) (*Result, error) {
+	if err := c.checkInsertFKs(mt, s, tx); err != nil {
+		return nil, err
+	}
 	res, err := c.execInsertRows(mt, s, tx)
 	if tx == nil || !tx.IsActive() {
 		if serr := mt.target.Sync(); err == nil && serr != nil {
@@ -941,6 +944,15 @@ func (c *Catalog) execInsertRows(mt *managedTable, s *InsertStmt, tx *TxState) (
 				if s.ConflictWhere != nil && !evalExpr(*prevDoc, s.ConflictWhere) {
 					continue
 				}
+				if s.ConflictWhereFn != nil {
+					ok, err := s.ConflictWhereFn(*prevDoc, cand)
+					if err != nil {
+						return nil, err
+					}
+					if !ok {
+						continue
+					}
+				}
 				newFields := map[string]string{}
 				for k, v := range prevDoc.Fields {
 					newFields[k] = v
@@ -950,7 +962,13 @@ func (c *Catalog) execInsertRows(mt *managedTable, s *InsertStmt, tx *TxState) (
 				for k, sv := range s.ConflictSets {
 					val := sv.Literal
 					isNull := sv.IsNull
-					if sv.ExcludedCol != "" {
+					if sv.Fn != nil {
+						v, n, err := sv.Fn(*prevDoc, cand)
+						if err != nil {
+							return nil, err
+						}
+						val, isNull = v, n
+					} else if sv.ExcludedCol != "" {
 						if ev, ok := docField(cand, sv.ExcludedCol); ok {
 							val = ev
 							isNull = false
@@ -1062,6 +1080,9 @@ func fetchTableCandidatesCols(mt *managedTable, where Expr, cols []string) ([]se
 }
 
 func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) (*Result, error) {
+	if err := c.checkUpdateFKs(mt, s, tx); err != nil {
+		return nil, err
+	}
 	res, err := c.execUpdateRows(mt, s, tx)
 	if tx == nil || !tx.IsActive() {
 		if serr := mt.target.Sync(); err == nil && serr != nil {
@@ -1307,7 +1328,7 @@ func projectAndShapeSelect(matched []segment.Document, s *SelectStmt, colTypes m
 	}
 	var rows []map[string]any
 	if hasAgg {
-		rows = aggregateDocs(matched, s)
+		rows = aggregateDocs(matched, s, colTypes)
 	} else {
 		if len(s.OrderBy) > 0 {
 			sortDocs(matched, s.OrderBy)

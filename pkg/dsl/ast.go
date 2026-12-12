@@ -1,19 +1,29 @@
 package dsl
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode"
+
+	"auscultix-idx/pkg/segment"
 )
 
 type token struct {
 	kind string // ident, str, num, sym
 	val  string
+	pos  int // byte offsets in the statement text (for SQLite-style column names)
+	end  int
 }
 
 func lex(s string) ([]token, error) {
 	var out []token
+	mark := 0 // start of the token being read
 	for i := 0; i < len(s); {
+		if n := len(out); n > 0 && out[n-1].end == 0 {
+			out[n-1].pos, out[n-1].end = mark, i
+		}
+		mark = i
 		ch := s[i]
 		if unicode.IsSpace(rune(ch)) {
 			i++
@@ -118,6 +128,9 @@ func lex(s string) ([]token, error) {
 		}
 		return nil, fmt.Errorf("unexpected character %q", ch)
 	}
+	if n := len(out); n > 0 && out[n-1].end == 0 {
+		out[n-1].pos, out[n-1].end = mark, len(s)
+	}
 	return out, nil
 }
 
@@ -209,12 +222,15 @@ type SelectStmt struct {
 	OrderBy  []OrderItem
 	Limit    int
 	Offset   int
+	gen      *gSelect // the same statement read by the general parser (joins, GROUP BY)
 }
 
 type ConflictSetVal struct {
 	Literal     string
 	ExcludedCol string
 	IsNull      bool
+	// Fn computes the value from the existing row and the row that was refused (excluded)
+	Fn func(prev, excluded segment.Document) (string, bool, error)
 }
 
 type InsertStmt struct {
@@ -223,11 +239,13 @@ type InsertStmt struct {
 	ConflictCols   []string
 	ConflictSets   map[string]ConflictSetVal
 	ConflictWhere  Expr
-	Table          string
-	Alias          string
-	Cols           []string
-	Rows           [][]string
-	RowNulls       [][]bool
+	// ConflictWhereFn is a DO UPDATE ... WHERE read by the general parser
+	ConflictWhereFn func(prev, excluded segment.Document) (bool, error)
+	Table           string
+	Alias           string
+	Cols            []string
+	Rows            [][]string
+	RowNulls        [][]bool
 }
 
 type UpdateStmt struct {
@@ -267,6 +285,7 @@ type ForeignKey struct {
 }
 
 type CreateTableStmt struct {
+	SQL         string            `json:"sql,omitempty"` // the statement as written (sqlite_master)
 	Table       string            `json:"table"`
 	IfNotExists bool              `json:"ifNotExists,omitempty"`
 	Columns     []ColumnDef       `json:"columns,omitempty"`
@@ -302,6 +321,7 @@ type DescribeTableStmt struct {
 type AlterTableStmt struct {
 	Table  string
 	Column ColumnDef
+	ColSQL string // the column definition as written
 }
 
 type TxStmt struct {
@@ -315,6 +335,8 @@ type BackupStmt struct {
 type parser struct {
 	toks []token
 	pos  int
+	src  string // statement text, for column names
+	aggs *aggSink
 }
 
 func (p *parser) peek() (token, bool) {
@@ -368,15 +390,44 @@ func parseStatementsParams(sql string, params []any) ([]any, error) {
 	if err := bindTokenParams(toks, params); err != nil {
 		return nil, err
 	}
-	p := &parser{toks: toks}
+	p := &parser{toks: toks, src: sql}
 	var stmts []any
 	for p.pos < len(p.toks) {
 		if p.matchUpper(";") {
 			continue
 		}
+		start := p.pos
 		stmt, err := p.parseOne()
-		if err != nil {
-			return nil, err
+		if err == nil && p.pos < len(p.toks) && p.toks[p.pos].val != ";" {
+			err = fmt.Errorf("unexpected %q after statement", p.toks[p.pos].val)
+		}
+		if ct, ok := stmt.(*CreateTableStmt); ok && err == nil {
+			ct.SQL = p.srcText(start, p.pos)
+		}
+		if sel, ok := stmt.(*SelectStmt); ok && err == nil && (len(sel.Joins) > 0 || sel.Join != nil || len(sel.GroupBy) > 0 || sel.Having != nil) {
+			// keep a general reading too: SQLite results for joins and groups (see preferGeneral)
+			end := p.pos
+			p.pos = start
+			if g, gerr := p.parseGeneral(); gerr == nil {
+				sel.gen = g.(*GenSelectStmt).sel
+			}
+			p.pos = end
+		}
+		if err != nil || needsGeneral(stmt) {
+			// The fast parser covers a subset of SQL. Anything else goes to the general
+			// parser and executor (expressions anywhere, subqueries, INSERT ... SELECT ...).
+			p.pos = start
+			g, gerr := p.parseGeneral()
+			if gerr != nil {
+				if err == nil {
+					err = gerr
+				}
+				if isGeneralStmtStart(p.toks[start].val) {
+					err = gerr
+				}
+				return nil, err
+			}
+			stmt = g
 		}
 		stmts = append(stmts, stmt)
 		p.matchUpper(";")
@@ -405,22 +456,30 @@ func bindTokenParams(toks []token, params []any) error {
 			return fmt.Errorf("missing bind parameter #%d (have %d)", idx+1, len(params))
 		}
 		val := params[idx]
+		pos, end := toks[i].pos, toks[i].end
 		switch v := val.(type) {
 		case nil:
 			toks[i] = token{kind: "ident", val: "NULL"}
 		case bool:
-			if v {
-				toks[i] = token{kind: "str", val: "true"}
+			if v { // stored as 1 / 0, as SQLite does
+				toks[i] = token{kind: "num", val: "1"}
 			} else {
-				toks[i] = token{kind: "str", val: "false"}
+				toks[i] = token{kind: "num", val: "0"}
 			}
-		case int, int64, int32, uint, uint64, uint32, float64, float32:
+		case float64:
+			toks[i] = token{kind: "num", val: formatNum(v)}
+		case float32:
+			toks[i] = token{kind: "num", val: formatNum(float64(v))}
+		case json.Number:
+			toks[i] = token{kind: "num", val: v.String()}
+		case int, int64, int32, uint, uint64, uint32:
 			toks[i] = token{kind: "num", val: fmt.Sprint(v)}
 		case []byte:
 			toks[i] = token{kind: "str", val: string(v)}
 		default:
 			toks[i] = token{kind: "str", val: fmt.Sprint(v)}
 		}
+		toks[i].pos, toks[i].end = pos, end
 	}
 	return nil
 }
@@ -434,7 +493,7 @@ func IsReadOnlySQL(sql string) (bool, error) {
 	}
 	for _, st := range stmts {
 		switch s := st.(type) {
-		case *SelectStmt, *ShowTablesStmt, *DescribeTableStmt:
+		case *SelectStmt, *GenSelectStmt, *PragmaStmt, *ShowTablesStmt, *DescribeTableStmt:
 			continue
 		case *SimpleStmt:
 			if s.Command == "STATS" || s.Command == "VERIFY" {
@@ -688,6 +747,13 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 	for p.pos < len(p.toks) && p.peekUpper() != ";" {
 		kw := p.peekUpper()
 		switch kw {
+		case "WITHOUT": // SQLite WITHOUT ROWID: rows are found by the primary key here anyway
+			p.next()
+			if !p.matchUpper("ROWID") {
+				return nil, fmt.Errorf("expected ROWID after WITHOUT")
+			}
+		case "STRICT", ",":
+			p.next()
 		case "WITH":
 			p.next()
 			if err := p.expectSym("("); err != nil {
@@ -876,22 +942,52 @@ func (p *parser) parseAlterTable() (*AlterTableStmt, error) {
 		return nil, fmt.Errorf("expected ADD in ALTER TABLE")
 	}
 	_ = p.matchUpper("COLUMN")
+	colStart := p.pos
 	colTok, ok := p.next()
 	if !ok || colTok.val == ";" {
 		return nil, fmt.Errorf("expected column name")
 	}
-	colType := "STRING"
-	if nt, ok := p.peek(); ok && nt.val != ";" {
-		colType = strings.ToUpper(nt.val)
-		p.next()
+	col := ColumnDef{Name: strings.ToLower(colTok.val), Type: "STRING"}
+	if nt, ok := p.peek(); ok && nt.val != ";" && nt.kind == "ident" {
+		switch strings.ToUpper(nt.val) {
+		case "NOT", "NULL", "DEFAULT", "REFERENCES", "COLLATE", "UNIQUE", "PRIMARY", "CHECK":
+		default:
+			col.Type = strings.ToUpper(nt.val)
+			p.next()
+		}
 	}
-	return &AlterTableStmt{
-		Table: strings.ToLower(tblTok.val),
-		Column: ColumnDef{
-			Name: strings.ToLower(colTok.val),
-			Type: colType,
-		},
-	}, nil
+	for p.pos < len(p.toks) && p.peekUpper() != ";" {
+		switch ck := p.peekUpper(); ck {
+		case "NOT":
+			p.next()
+			if !p.matchUpper("NULL") {
+				return nil, fmt.Errorf("expected NULL after NOT in column %s", col.Name)
+			}
+			col.NotNull = true
+		case "NULL":
+			p.next()
+		case "DEFAULT":
+			p.next()
+			v, isNull, err := p.parseDefault()
+			if err != nil {
+				return nil, fmt.Errorf("column %s: %w", col.Name, err)
+			}
+			col.HasDefault, col.Default = !isNull, v
+		case "REFERENCES":
+			p.next()
+			r, err := p.parseReferences()
+			if err != nil {
+				return nil, fmt.Errorf("column %s: %w", col.Name, err)
+			}
+			col.Ref = r
+		case "COLLATE":
+			p.next()
+			p.next()
+		default:
+			return nil, fmt.Errorf("unsupported column constraint %q in ALTER TABLE ADD COLUMN", ck)
+		}
+	}
+	return &AlterTableStmt{Table: strings.ToLower(tblTok.val), Column: col, ColSQL: p.srcText(colStart, p.pos)}, nil
 }
 
 func (p *parser) parseSelect() (*SelectStmt, error) {

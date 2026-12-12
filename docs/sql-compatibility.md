@@ -40,6 +40,22 @@
 - **DELETE**: `DELETE FROM <tbl> [WHERE ...]`
 - **Transactions**: `BEGIN`, `COMMIT`, `ROLLBACK` (both single-request batches and stateful session-bound transactions). One transaction writes at a time; other writers wait up to `Catalog.BusyTimeout` (default 10s) before getting "database is locked".
 
+## General SQL (SQLite semantics)
+
+Statements the narrow grammar above does not read run on a general executor with SQLite's rules. The engine picks it on its own; nothing changes in the SQL.
+
+- **When:** any statement the narrow parser refuses, every `SELECT` with a join, `GROUP BY`, `HAVING` or an aggregate (except `GROUP BY` on `analytics` and `timeseries` tables, which stay on the column store), and queries on `sqlite_master` / `sqlite_schema`.
+- **Values:** NULL, integer, real and text, with column affinity as in SQLite (`'5' = 5` on an INTEGER column, integer division `7/2 = 3`, NULL in arithmetic and three-valued `AND`/`OR`). Results carry the type: `SELECT 1` returns the number 1.
+- **Queries:** `alias.*`, any expression in the select list, `WHERE`, `ON`, `GROUP BY`, `HAVING` and `ORDER BY` (by expression, alias or position); `INNER`, `LEFT`, `CROSS` joins and `USING`; subqueries as tables, scalar values, `IN`, `EXISTS`, correlated or not; row values `(a, b) IN (SELECT ...)`; `UNION [ALL]`, `INTERSECT`, `EXCEPT`; `DISTINCT`; `LIMIT` / `OFFSET` as expressions.
+- **Aggregates:** `COUNT`, `SUM`, `TOTAL`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`, each with `DISTINCT`. Groups come out sorted by their key, and a bare column next to `MIN()` / `MAX()` comes from that row, as in SQLite.
+- **Functions:** `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, two-argument `MAX` / `MIN`, `ABS`, `SIGN`, `ROUND`, `LENGTH`, `LOWER`, `UPPER`, `TRIM` family, `REPLACE`, `SUBSTR`, `INSTR`, `TYPEOF`, `QUOTE`, `HEX`, `CHAR`, `UNICODE`, `PRINTF` / `FORMAT`; `CAST`; `LIKE` (with `ESCAPE`), `GLOB`, `BETWEEN`, `COLLATE NOCASE`.
+- **Dates:** `CURRENT_DATE` / `TIME` / `TIMESTAMP`, `DATE`, `TIME`, `DATETIME`, `JULIANDAY`, `UNIXEPOCH`, `STRFTIME`, with time zones in the text (`+09:00`, `Z`) and the modifiers `±N days|hours|minutes|seconds|months|years`, `start of day|month|year`, `weekday N`, `localtime`, `utc`.
+- **Writes:** `INSERT ... SELECT`, `REPLACE INTO`, `INSERT OR <policy>`, `DEFAULT VALUES`; `ON CONFLICT (...) DO UPDATE SET col = <expression over the old row and excluded.*> [WHERE ...]`; `UPDATE` and `DELETE` with any expression and subqueries in `SET` and `WHERE`. All of them work inside transactions and see rows written earlier in it.
+- **Schema reading:** `sqlite_master` lists the application's tables (not the engine's `sys_` tables) with the `CREATE TABLE` text as written; `ALTER TABLE ADD COLUMN` adds the column to that text, as SQLite does, and fills the default into existing rows. `PRAGMA table_info(t)` / `table_xinfo(t)` return SQLite's columns; other pragmas (`foreign_keys`, `journal_mode`, ...) are accepted and return nothing.
+- **Accepted and ignored in `CREATE TABLE`:** `WITHOUT ROWID`, `STRICT`.
+- **Join results** are keyed by plain column names (`cve`, not `a.cve`), as SQLite names them; a repeated name gets a suffix (`name:1`). `Result.Columns` lists the names in order.
+- **Not yet:** window functions (`OVER (...)`), `FILTER`, `WITH` (common table expressions), `RETURNING`, subqueries inside `ON CONFLICT DO UPDATE`, and the `sqlite_sequence` table. A column named `key`, `payload` or `doc_id` clashes with the engine's own fields.
+
 ## Column storage (hybrid and columnar layouts)
 Each segment stores its fields column by column, after Parquet and ORC:
 - **Pages** of 4096 rows, each with row and null counts and a numeric or text (lower-cased) min/max.
@@ -149,7 +165,7 @@ CREATE TABLE findings (..., component_id INTEGER,
 - `ON DELETE CASCADE` deletes the rows pointing at a deleted row (and so on down), `SET NULL` clears the column, `NO ACTION` / `RESTRICT` (the default) refuses the delete while rows point at it.
 - A delete with such work runs as one transaction (inside an open transaction it is part of it), so it happens entirely or not at all.
 - Without a column, `REFERENCES t` means t's primary key. Single-column keys only; `ON UPDATE` accepts only `NO ACTION` / `RESTRICT`; `SET DEFAULT` is refused.
-- Not checked: that an inserted or updated row points at an existing row.
+- `INSERT` and `UPDATE` check that a non-NULL value points at an existing row (inside a transaction, rows written earlier in it count); otherwise `FOREIGN KEY constraint failed`.
 
 ## Indexes over several columns, unique indexes
 

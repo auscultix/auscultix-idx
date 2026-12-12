@@ -40,6 +40,12 @@ func (mt *managedTable) indexedColumns() []string {
 // The caller holds mt.idxMu (read).
 func (mt *managedTable) planIDs(ex Expr) (map[uint64]struct{}, bool) {
 	switch e := ex.(type) {
+	case *docIDSet:
+		out := make(map[uint64]struct{}, len(e.ids))
+		for id := range e.ids {
+			out[id] = struct{}{}
+		}
+		return out, true
 	case *CompareExpr:
 		if e.ValCol != "" {
 			return nil, false
