@@ -2,8 +2,9 @@ package dsl
 
 // Table types by purpose. CREATE TABLE ... WITH (type='...') picks storage defaults and rules:
 //
-//	record     rows that are read and changed one by one (default for typed tables): mutable, row layout,
-//	           no full-text index; look-ups go through the primary key and CREATE INDEX columns
+//	record     rows that are read and changed one by one: mutable, rows plus column chunks (so
+//	           GROUP BY and COUNT read columns), no full-text index; look-ups go through the primary
+//	           key and CREATE INDEX columns
 //	log        evidence and audit trails: append-only, hash-chained parts (VERIFY), batched fsync
 //	analytics  wide scans and aggregates: mutable, column layout with zone maps, no full-text index
 //	search     free text: mutable, row and full-text index (all text columns, or fulltext='a,b')
@@ -21,7 +22,7 @@ import (
 var tableTypes = map[string]struct {
 	mode, layout, sync, fulltext string
 }{
-	"record":     {"mutable", "row", "", "none"},
+	"record":     {"mutable", "hybrid", "", "none"},
 	"log":        {"append_only", "row", "batch", "none"},
 	"analytics":  {"mutable", "columnar", "", "none"},
 	"search":     {"mutable", "hybrid", "", "all"},

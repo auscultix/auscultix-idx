@@ -34,7 +34,7 @@ func TestTableTypes(t *testing.T) {
 	exec(`CREATE TABLE k (k STRING PRIMARY KEY, v STRING) WITH (type='kv')`)
 	exec(`CREATE TABLE ts (t INTEGER, dev STRING, v REAL) WITH (type='timeseries', time='t')`)
 
-	want := map[string][3]string{"r": {"record", "mutable", "row"}, "l": {"log", "append_only", "row"}, "a": {"analytics", "mutable", "columnar"},
+	want := map[string][3]string{"r": {"record", "mutable", "hybrid"}, "l": {"log", "append_only", "row"}, "a": {"analytics", "mutable", "columnar"},
 		"s": {"search", "mutable", "hybrid"}, "k": {"kv", "mutable", "row"}, "ts": {"timeseries", "append_only", "row"}}
 	for _, row := range exec(`SHOW TABLES`).Rows {
 		w := want[row["table"].(string)]

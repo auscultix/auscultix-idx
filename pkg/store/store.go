@@ -842,7 +842,9 @@ func (s *Store) AllDocs() ([]segment.Document, error) {
 	return out, nil
 }
 
-func (s *Store) SegmentsSnapshot() ([]*segment.Reader, int) {
+// SegmentsSnapshot returns the live segments (acquired; Release each) and a copy of the
+// in-memory rows, both taken under one read lock.
+func (s *Store) SegmentsSnapshot() ([]*segment.Reader, []segment.Document) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cp := make([]*segment.Reader, 0, len(s.segments))
@@ -851,7 +853,12 @@ func (s *Store) SegmentsSnapshot() ([]*segment.Reader, int) {
 			cp = append(cp, seg)
 		}
 	}
-	return cp, len(s.memDocs)
+	mem := make([]segment.Document, 0, len(s.memDocs))
+	for _, d := range s.memDocs {
+		mem = append(mem, d)
+	}
+	sort.Slice(mem, func(i, j int) bool { return mem[i].ID < mem[j].ID })
+	return cp, mem
 }
 
 func (s *Store) getLocked(docID uint64) (*segment.Document, bool, error) {

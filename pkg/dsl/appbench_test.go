@@ -123,6 +123,7 @@ func TestAppBench(t *testing.T) {
 		{"order", `SELECT id FROM interfaces WHERE scan_id = ? ORDER BY id DESC LIMIT 10`, []any{9}},
 		{"group", `SELECT kind, COUNT(*) AS n FROM interfaces GROUP BY kind`, nil},
 		{"update pk", `UPDATE interfaces SET kind = 'db' WHERE id = ?`, []any{n / 3}},
+		{"group fresh", `SELECT kind, COUNT(*) AS n, MAX(scan_id) AS m FROM interfaces GROUP BY kind`, nil}, // right after a write: unflushed rows
 		{"delete scan", `DELETE FROM interfaces WHERE scan_id = ?`, []any{200}},
 	}
 	fmt.Printf("APPBENCH rows=%d insert=%.1fs (%.0f rows/s) disk=%.1fMB open=%dms heap+%.1fMB\n",

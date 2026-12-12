@@ -108,14 +108,14 @@ type aggAccum struct {
 }
 
 func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool) {
-	segs, memCount := target.SegmentsSnapshot()
+	segs, memDocs := target.SegmentsSnapshot()
 	defer func() {
 		for _, seg := range segs {
 			seg.Release()
 		}
 	}()
-	if memCount > 0 || len(segs) == 0 {
-		return nil, false
+	if len(segs) == 0 {
+		return nil, false // nothing on disk yet: the row path is as fast
 	}
 
 	neededCols := map[string]bool{}
@@ -162,6 +162,58 @@ func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool)
 		orderKeys = []string{""}
 	}
 
+	var aggCols []string
+	seenCol := map[string]bool{}
+	for _, it := range s.Items {
+		if it.Func != "" && it.Col != "*" && !seenCol[it.Col] {
+			seenCol[it.Col] = true
+			aggCols = append(aggCols, it.Col)
+		}
+	}
+	addRow := func(get func(string) (string, bool)) {
+		var gkBuilder strings.Builder
+		kv := map[string]string{}
+		for _, gcol := range s.GroupBy {
+			v, _ := get(gcol)
+			kv[gcol] = v
+			gkBuilder.WriteString(v)
+			gkBuilder.WriteByte(0)
+		}
+		gk := gkBuilder.String()
+		acc, ok := groups[gk]
+		if !ok {
+			acc = &aggAccum{
+				keyVals: kv,
+				nonNull: map[string]int{},
+				sum:     map[string]float64{},
+				numCnt:  map[string]int{},
+				minVal:  map[string]string{},
+				maxVal:  map[string]string{},
+			}
+			groups[gk] = acc
+			orderKeys = append(orderKeys, gk)
+		}
+		acc.count++
+		// Each column once per row, however many aggregates use it.
+		for _, col := range aggCols {
+			v, has := get(col)
+			if !has {
+				continue
+			}
+			acc.nonNull[col]++
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				acc.sum[col] += f
+				acc.numCnt[col]++
+			}
+			if cur, exists := acc.minVal[col]; !exists || compareValues(v, cur) < 0 {
+				acc.minVal[col] = v
+			}
+			if cur, exists := acc.maxVal[col]; !exists || compareValues(v, cur) > 0 {
+				acc.maxVal[col] = v
+			}
+		}
+	}
+
 	for _, seg := range segs {
 		if zoneCanSkip(seg.Cols, s.Where) {
 			continue
@@ -175,65 +227,22 @@ func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool)
 			colData[c] = cd
 		}
 
-		nRows := len(seg.Docs)
-		for rIdx := 0; rIdx < nRows; rIdx++ {
-			if len(seg.Dead) > 0 && seg.Dead[seg.Docs[rIdx].DocID] {
+		for rIdx := range seg.Docs {
+			if seg.IsDeleted(seg.Docs[rIdx].DocID) {
 				continue
 			}
 			if s.Where != nil && !evalColExpr(colData, rIdx, s.Where) {
 				continue
 			}
-
-			var gkBuilder strings.Builder
-			kv := map[string]string{}
-			for _, gcol := range s.GroupBy {
-				v, _ := colData[gcol].ValueAt(rIdx)
-				kv[gcol] = v
-				gkBuilder.WriteString(v)
-				gkBuilder.WriteByte(0)
-			}
-			gk := gkBuilder.String()
-			acc, ok := groups[gk]
-			if !ok {
-				acc = &aggAccum{
-					keyVals: kv,
-					nonNull: map[string]int{},
-					sum:     map[string]float64{},
-					numCnt:  map[string]int{},
-					minVal:  map[string]string{},
-					maxVal:  map[string]string{},
-				}
-				groups[gk] = acc
-				orderKeys = append(orderKeys, gk)
-			}
-			acc.count++
-			for _, it := range s.Items {
-				if it.Func == "" || it.Col == "*" {
-					continue
-				}
-				v, has := colData[it.Col].ValueAt(rIdx)
-				if !has {
-					continue
-				}
-				acc.nonNull[it.Col]++
-				if it.Func == "SUM" || it.Func == "AVG" {
-					if f, err := strconv.ParseFloat(v, 64); err == nil {
-						acc.sum[it.Col] += f
-						acc.numCnt[it.Col]++
-					}
-				}
-				if it.Func == "MIN" {
-					if cur, exists := acc.minVal[it.Col]; !exists || compareValues(v, cur) < 0 {
-						acc.minVal[it.Col] = v
-					}
-				}
-				if it.Func == "MAX" {
-					if cur, exists := acc.maxVal[it.Col]; !exists || compareValues(v, cur) > 0 {
-						acc.maxVal[it.Col] = v
-					}
-				}
-			}
+			addRow(func(c string) (string, bool) { return colData[c].ValueAt(rIdx) })
 		}
+	}
+	// Rows not yet flushed to a segment.
+	for _, d := range memDocs {
+		if s.Where != nil && !evalExpr(d, s.Where) {
+			continue
+		}
+		addRow(func(c string) (string, bool) { return docField(d, c) })
 	}
 
 	var rows []map[string]any

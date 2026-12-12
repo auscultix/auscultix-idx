@@ -529,7 +529,7 @@ func (l *Log) AllDocs() ([]segment.Document, error) {
 	return out, nil
 }
 
-func (l *Log) SegmentsSnapshot() ([]*segment.Reader, int) {
+func (l *Log) SegmentsSnapshot() ([]*segment.Reader, []segment.Document) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	cp := make([]*segment.Reader, 0, len(l.parts))
@@ -538,7 +538,7 @@ func (l *Log) SegmentsSnapshot() ([]*segment.Reader, int) {
 			cp = append(cp, p)
 		}
 	}
-	return cp, len(l.memDocs)
+	return cp, append([]segment.Document(nil), l.memDocs...)
 }
 
 func (l *Log) Stats() store.Stats {

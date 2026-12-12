@@ -9,7 +9,7 @@
 
     | type | storage | full-text | rules |
     |---|---|---|---|
-    | `record` | mutable, row | none | look-ups through the primary key and `CREATE INDEX` columns |
+    | `record` | mutable, hybrid (rows + column chunks) | none | look-ups through the primary key and `CREATE INDEX` columns |
     | `log` | append-only, row, batched fsync | none | no UPDATE/DELETE, hash-chained parts (`VERIFY`) |
     | `analytics` | mutable, columnar | none | zone-map aggregates |
     | `search` | mutable, hybrid | all text columns, or `fulltext='a,b'` | |
