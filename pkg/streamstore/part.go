@@ -48,7 +48,9 @@ type partHead struct {
 	Names      []string   `json:"names"`
 	States     []string   `json:"states"`
 	Cols       []colAt    `json:"cols"`
+	Grams      *colAt     `json:"grams,omitempty"` // text filters, one per gramRows rows (see grams.go); none in older parts
 	Checkpoint Checkpoint `json:"checkpoint"`
+	body       int        // where the columns start in the file
 }
 
 func (h *partHead) last() int64 { return h.First + int64(h.Count) - 1 }
@@ -104,6 +106,9 @@ func encodePart(rows []Row, cp Checkpoint, enc *zstd.Encoder) []byte {
 		body = enc.EncodeAll(c, body)
 		h.Cols = append(h.Cols, colAt{colNames[i], off, len(body) - off})
 	}
+	off := len(body)
+	body = enc.EncodeAll(encodeGrams(rows), body)
+	h.Grams = &colAt{"grams", off, len(body) - off}
 	hj, _ := json.Marshal(h)
 	out := make([]byte, 0, 8+len(hj)+len(body))
 	out = append(out, partMagic...)
@@ -122,7 +127,7 @@ func readPartHead(b []byte) (*partHead, []byte, error) {
 	if len(b) < 8+n {
 		return nil, nil, errPart
 	}
-	h := &partHead{}
+	h := &partHead{body: 8 + n}
 	if err := json.Unmarshal(b[8:8+n], h); err != nil {
 		return nil, nil, errPart
 	}

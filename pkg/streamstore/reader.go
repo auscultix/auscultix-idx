@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -15,14 +16,16 @@ import (
 // Reader reads a stream folder, also while a writer in another process adds to it. It sees complete frames and
 // complete parts only. Safe for use from several goroutines.
 type Reader struct {
-	dir   string
-	mu    sync.Mutex
-	dec   *zstd.Decoder
-	cache map[string]*part // decoded parts (files never change, so the name is the key)
-	order []string
-	segs  map[string]*segment // frames known per raw file (files only grow at the end)
-	fr    map[frameKey][]byte // decoded frames
-	frOrd []frameKey
+	dir     string
+	mu      sync.Mutex
+	dec     *zstd.Decoder
+	cache   map[string]*part // decoded parts (files never change, so the name is the key)
+	order   []string
+	segs    map[string]*segment // frames known per raw file (files only grow at the end)
+	fr      map[frameKey][]byte // decoded frames
+	frOrd   []frameKey
+	grams   map[string][][]uint64 // text filters per part
+	gramOrd []string
 }
 
 type frameKey struct {
@@ -33,6 +36,7 @@ type frameKey struct {
 const (
 	cacheParts  = 8
 	cacheFrames = 16
+	cacheGrams  = 256
 )
 
 // NewReader opens a folder for reading. The folder need not exist yet.
@@ -41,7 +45,7 @@ func NewReader(dir string) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{dir: dir, dec: dec, cache: map[string]*part{}, segs: map[string]*segment{}, fr: map[frameKey][]byte{}}, nil
+	return &Reader{dir: dir, dec: dec, cache: map[string]*part{}, segs: map[string]*segment{}, fr: map[frameKey][]byte{}, grams: map[string][][]uint64{}}, nil
 }
 
 // Close lets go of the decoder.
@@ -314,7 +318,11 @@ type RowQuery struct {
 	TFrom, TTo    int64 // TFrom <= T <= TTo
 	Name          string
 	States        []string // one of these
-	Match         func(*Row) bool
+	// Text is looked for in the fields and the name, ASCII letters in any case. Rows of TextConns match it
+	// as well (for text found in what is known of the connection).
+	Text      string
+	TextConns map[int64]bool
+	Match     func(*Row) bool // called last, for what is left
 }
 
 // Rows calls fn for each chosen row until it returns false. Rows made from deleted raw data are left out. A row
@@ -330,12 +338,20 @@ func (r *Reader) Rows(q RowQuery, fn func(*Row) bool) error {
 			parts[i], parts[j] = parts[j], parts[i]
 		}
 	}
+	var text []byte
+	var grams [][2]uint32 // pieces a block must have; none when the filters cannot help
+	if q.Text != "" {
+		text = Lower(q.Text)
+		if len(text) >= 3 && len(q.TextConns) == 0 {
+			grams = gramsOf(text)
+		}
+	}
 	for _, pf := range parts {
 		if (q.After > 0 && pf.last <= q.After) || (q.Before > 0 && pf.first >= q.Before) {
 			continue
 		}
 		var h *partHead
-		if q.TFrom != 0 || q.TTo != 0 || q.RawAfter != 0 || q.RawUpto != 0 || q.Name != "" || cut != 0 {
+		if q.TFrom != 0 || q.TTo != 0 || q.RawAfter != 0 || q.RawUpto != 0 || q.Name != "" || cut != 0 || grams != nil {
 			if h, err = r.head(pf.path); err != nil {
 				if os.IsNotExist(err) {
 					continue
@@ -344,6 +360,25 @@ func (r *Reader) Rows(q RowQuery, fn func(*Row) bool) error {
 			}
 			if (q.TTo != 0 && h.TMin > q.TTo) || (q.TFrom != 0 && h.TMax < q.TFrom) || (q.RawUpto != 0 && h.RawMin > q.RawUpto) ||
 				(q.RawAfter != 0 && h.RawMax <= q.RawAfter) || h.RawMax <= cut || (q.Name != "" && !has(h.Names, q.Name)) {
+				continue
+			}
+		}
+		var alive []bool // per block of gramRows rows; nil = all
+		if grams != nil && h.Grams != nil {
+			fs, err := r.filters(pf.path, h)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return err
+			}
+			alive = make([]bool, len(fs))
+			any := false
+			for i, f := range fs {
+				alive[i] = mayHave(f, grams)
+				any = any || alive[i]
+			}
+			if !any {
 				continue
 			}
 		}
@@ -363,24 +398,113 @@ func (r *Reader) Rows(q RowQuery, fn func(*Row) bool) error {
 				hi = sort.Search(len(pt.rows), func(i int) bool { return pt.rows[i].T > q.TTo })
 			}
 		}
-		for k := lo; k < hi; k++ {
-			i := k
+		at := func(k int) int { // k-th row in the order asked for
 			if q.Desc {
-				i = hi - 1 - (k - lo)
+				return hi - 1 - k
 			}
-			x := &pt.rows[i]
-			if (q.After > 0 && x.ID <= q.After) || (q.Before > 0 && x.ID >= q.Before) || x.RawFrom <= cut ||
+			return lo + k
+		}
+		keep := func(x *Row) bool {
+			return !((q.After > 0 && x.ID <= q.After) || (q.Before > 0 && x.ID >= q.Before) || x.RawFrom <= cut ||
 				(q.RawAfter != 0 && x.RawFrom <= q.RawAfter) || (q.RawUpto != 0 && x.RawFrom > q.RawUpto) ||
 				(q.TFrom != 0 && x.T < q.TFrom) || (q.TTo != 0 && x.T > q.TTo) || (q.Name != "" && x.Name != q.Name) ||
-				(len(q.States) > 0 && !has(q.States, x.State)) || (q.Match != nil && !q.Match(x)) {
-				continue
+				(len(q.States) > 0 && !has(q.States, x.State)))
+		}
+		var hit []bool
+		for w := 0; w < hi-lo; w += textWindow {
+			we := min(w+textWindow, hi-lo)
+			if text != nil {
+				hit = textHits(pt.rows, at, w, we, keep, alive, text, q.TextConns, hit)
 			}
-			if !fn(x) {
-				return nil
+			for k := w; k < we; k++ {
+				i := at(k)
+				x := &pt.rows[i]
+				if text != nil {
+					if !hit[k-w] {
+						continue
+					}
+				} else if !keep(x) {
+					continue
+				}
+				if q.Match != nil && !q.Match(x) {
+					continue
+				}
+				if !fn(x) {
+					return nil
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// textWindow is how many rows are looked at together for text, by several goroutines when there are many.
+const textWindow = 1 << 15
+
+// textHits tells for the rows at(w)..at(we-1) whether they are kept and hold the text.
+func textHits(rows []Row, at func(int) int, w, we int, keep func(*Row) bool, alive []bool, text []byte, conns map[int64]bool, hit []bool) []bool {
+	hit = append(hit[:0], make([]bool, we-w)...)
+	look := func(a, b int) {
+		for k := a; k < b; k++ {
+			i := at(k)
+			if alive != nil && !alive[i/gramRows] {
+				continue
+			}
+			x := &rows[i]
+			hit[k-w] = keep(x) && (conns[x.Conn] || ContainsFold(x.Fields, text) || ContainsFold([]byte(x.Name), text))
+		}
+	}
+	n := runtime.GOMAXPROCS(0)
+	if n <= 1 || we-w < 4096 {
+		look(w, we)
+		return hit
+	}
+	var wg sync.WaitGroup
+	step := (we - w + n - 1) / n
+	for a := w; a < we; a += step {
+		wg.Add(1)
+		go func(a, b int) {
+			defer wg.Done()
+			look(a, b)
+		}(a, min(a+step, we))
+	}
+	wg.Wait()
+	return hit
+}
+
+// filters gives a part's text filters, read once (parts never change).
+func (r *Reader) filters(p string, h *partHead) ([][]uint64, error) {
+	key := filepath.Base(p)
+	r.mu.Lock()
+	fs, ok := r.grams[key]
+	r.mu.Unlock()
+	if ok {
+		return fs, nil
+	}
+	f, err := openFile(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	zb := make([]byte, h.Grams.Len)
+	if _, err := f.ReadAt(zb, int64(h.body+h.Grams.Off)); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, err := r.dec.DecodeAll(zb, nil)
+	if err != nil {
+		return nil, errPart
+	}
+	if fs, err = decodeGrams(b); err != nil {
+		return nil, err
+	}
+	if len(r.gramOrd) >= cacheGrams {
+		delete(r.grams, r.gramOrd[0])
+		r.gramOrd = r.gramOrd[1:]
+	}
+	r.grams[key], r.gramOrd = fs, append(r.gramOrd, key)
+	return fs, nil
 }
 
 func has(list []string, s string) bool {

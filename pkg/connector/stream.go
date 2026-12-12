@@ -105,38 +105,6 @@ func (c *Connector) streamReader(dir string) (*streamstore.Reader, error) {
 	return r, nil
 }
 
-// containsFold: needle (already lower case) in hay, ASCII letters compared in any case.
-func containsFold(hay []byte, needle []byte) bool {
-	if len(needle) == 0 {
-		return true
-	}
-	first := needle[0]
-	for i := 0; i+len(needle) <= len(hay); i++ {
-		c := hay[i]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != first {
-			continue
-		}
-		ok := true
-		for k := 1; k < len(needle); k++ {
-			c := hay[i+k]
-			if 'A' <= c && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			if c != needle[k] {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *Connector) streamCall(payload []byte) (any, error) {
 	var q streamReq
 	if err := json.Unmarshal(payload, &q); err != nil {
@@ -175,16 +143,21 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 		if limit <= 0 {
 			limit = 100
 		}
-		text := []byte(strings.ToLower(q.Text))
 		rq := streamstore.RowQuery{Desc: q.Desc, After: q.After, Before: q.Before, RawAfter: q.RawAfter, RawUpto: q.RawUpto, TFrom: q.TFrom, TTo: q.TTo,
-			Name: q.Name, States: q.States}
-		if len(text) > 0 || q.Conn != 0 {
-			rq.Match = func(r *streamstore.Row) bool {
-				if q.Conn != 0 && r.Conn != q.Conn {
-					return false
+			Name: q.Name, States: q.States, Text: q.Text}
+		if q.Text != "" { // text in a connection's first address picks all its rows
+			text := streamstore.Lower(q.Text)
+			for id, e := range conns {
+				if streamstore.ContainsFold([]byte(e.A), text) {
+					if rq.TextConns == nil {
+						rq.TextConns = map[int64]bool{}
+					}
+					rq.TextConns[id] = true
 				}
-				return len(text) == 0 || containsFold(r.Fields, text) || containsFold([]byte(r.Name), text) || containsFold([]byte(conns[r.Conn].A), text)
 			}
+		}
+		if q.Conn != 0 {
+			rq.Match = func(r *streamstore.Row) bool { return r.Conn == q.Conn }
 		}
 		if q.What == "names" {
 			type key struct{ name, proto string }
