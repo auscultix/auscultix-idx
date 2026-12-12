@@ -111,21 +111,35 @@ func (c *Connector) handleRPCConn(nc net.Conn) {
 		_ = tc.SetNoDelay(true)
 	}
 
-	// Acquire one pooled logical Connection for the lifetime of this socket
+	_ = c.serveRPCStream(nc, nc, true, false)
+}
+
+// ServeStdio answers RPC frames read from r on w until r ends (the parent process closed
+// its end). Frames are not compressed, and no token is needed: only the process that
+// started this one can write to its standard input.
+func (c *Connector) ServeStdio(r io.Reader, w io.Writer) error {
+	return c.serveRPCStream(r, w, false, true)
+}
+
+func (c *Connector) serveRPCStream(rd io.Reader, wr io.Writer, compress, trusted bool) error {
+	// Acquire one pooled logical Connection for the lifetime of this stream
 	logical, err := c.Connect(context.Background(), ConnectOptions{})
 	if err != nil {
-		return
+		return err
 	}
 	defer logical.Close()
 
-	r := bufio.NewReaderSize(nc, 64*1024)
-	w := bufio.NewWriterSize(nc, 64*1024)
-	authed := c.opts.AuthToken == ""
+	r := bufio.NewReaderSize(rd, 64*1024)
+	w := bufio.NewWriterSize(wr, 64*1024)
+	authed := c.opts.AuthToken == "" || trusted
 
 	for {
 		op, reqID, payload, err := readRPCFrame(r)
 		if err != nil {
-			return
+			if err == io.EOF {
+				return nil
+			}
+			return err
 		}
 		var respBytes []byte
 		if op == opAuth {
@@ -144,11 +158,11 @@ func (c *Connector) handleRPCConn(nc net.Conn) {
 		} else {
 			respBytes = c.dispatchRPC(context.Background(), logical, op, payload)
 		}
-		if err := writeRPCFrame(w, op, reqID, respBytes); err != nil {
-			return
+		if err := writeRPCFrameOpt(w, op, reqID, respBytes, compress); err != nil {
+			return err
 		}
 		if err := w.Flush(); err != nil {
-			return
+			return err
 		}
 	}
 }
@@ -266,8 +280,12 @@ func readRPCFrame(r io.Reader) (byte, uint32, []byte, error) {
 }
 
 func writeRPCFrame(w io.Writer, op byte, reqID uint32, payload []byte) error {
+	return writeRPCFrameOpt(w, op, reqID, payload, true)
+}
+
+func writeRPCFrameOpt(w io.Writer, op byte, reqID uint32, payload []byte, compress bool) error {
 	verFlags := rpcVer
-	if len(payload) >= rpcCompressMinSize && rpcZstdEnc != nil {
+	if compress && len(payload) >= rpcCompressMinSize && rpcZstdEnc != nil {
 		comp := rpcZstdEnc.EncodeAll(payload, nil)
 		if len(comp) < len(payload) {
 			payload = comp

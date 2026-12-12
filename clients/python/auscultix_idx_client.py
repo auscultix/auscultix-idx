@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import socket
 import struct
+import subprocess
+import threading
 import urllib.request
 from typing import Any, Dict, List, Optional
 
@@ -138,3 +140,77 @@ class AuscultixHTTPClient:
         if params is not None:
             body["params"] = params
         return self._req("POST", "/v1/query", body)
+
+
+class AuscultixPipeClient:
+    """Starts `auscultix-idx serve -stdio -db <dir>` as a child process and talks to it over
+    its standard input/output: no network, no port, no token. The engine ends when this
+    client closes (or this process ends). Calls are serialized with a lock."""
+
+    def __init__(self, exe: str, db_dir: str, stderr: Any = None) -> None:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc = subprocess.Popen([exe, "serve", "-stdio", "-db", db_dir], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=stderr if stderr is not None else subprocess.DEVNULL,
+                                      creationflags=flags)
+        self._lock = threading.Lock()
+        self._seq = 0
+        self.session_id: Optional[str] = None
+
+    def _read(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self._proc.stdout.read(n - len(buf))
+            if not chunk:
+                raise ConnectionError(f"auscultix-idx ended (exit {self._proc.poll()})")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _call(self, op: int, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = json.dumps(body).encode("utf-8") if body is not None else b""
+        with self._lock:
+            self._seq = (self._seq + 1) & 0xFFFFFFFF
+            req_id = self._seq
+            self._proc.stdin.write(_MAGIC + struct.pack("<BBII", _VER, op, req_id, len(payload)) + payload)
+            self._proc.stdin.flush()
+            rhdr = self._read(12)
+            if rhdr[:2] != _MAGIC:
+                raise ValueError("invalid RPC magic")
+            ver_flags, _, got_id, length = struct.unpack("<BBII", rhdr[2:12])
+            raw = self._read(length) if length > 0 else b"{}"
+        if got_id != req_id:
+            raise ValueError(f"mismatched req_id {got_id} != {req_id}")
+        if ver_flags & _FLAG_ZSTD:
+            raise RuntimeError("compressed frame on a pipe")
+        resp = json.loads(raw.decode("utf-8"))
+        if not resp.get("ok", False):
+            raise RuntimeError(resp.get("error", "unknown RPC error"))
+        return resp
+
+    def ping(self) -> bool:
+        return bool(self._call(OP_PING).get("ok"))
+
+    def begin_session(self, client_id: str = "python-pipe", read_only: bool = False) -> Dict[str, Any]:
+        resp = self._call(OP_CREATE_SESSION, {"clientId": client_id, "readOnly": read_only})
+        self.session_id = resp["session"]["id"]
+        return resp["session"]
+
+    def exec(self, sql: str, params: Optional[List[Any]] = None, read_only: bool = False) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"sessionId": self.session_id or "", "readOnly": read_only, "sql": sql}
+        if params is not None:
+            body["params"] = params
+        return self._call(OP_QUERY, body)["result"]
+
+    def close(self) -> None:
+        if self._proc.poll() is None:
+            try:
+                self._proc.stdin.close()
+                self._proc.wait(timeout=30)
+            except Exception:
+                self._proc.kill()
+                self._proc.wait()
+
+    def __enter__(self) -> "AuscultixPipeClient":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()

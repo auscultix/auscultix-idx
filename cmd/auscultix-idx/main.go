@@ -194,7 +194,26 @@ func main() {
 		tlsKey := fs.String("tls-key", "", "optional TLS private key PEM path")
 		maxConns := fs.Int("max-conns", 64, "max concurrent pooled connections")
 		sessionTTL := fs.Duration("session-ttl", 30*time.Minute, "session TTL")
+		stdio := fs.Bool("stdio", false, "answer RPC frames on standard input/output (no network); ends when input closes")
 		_ = fs.Parse(args)
+
+		if *stdio {
+			connMgr, err := connector.Open(*dbDir, connector.Options{MaxOpenConns: 4, SessionTTL: *sessionTTL})
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "open:", err)
+				os.Exit(1)
+			}
+			fmt.Fprintf(os.Stderr, "auscultix-idx serving on standard input/output (catalog=%s)\n", *dbDir)
+			serr := connMgr.ServeStdio(os.Stdin, os.Stdout)
+			if cerr := connMgr.Close(); serr == nil {
+				serr = cerr
+			}
+			if serr != nil {
+				fmt.Fprintln(os.Stderr, "stdio:", serr)
+				os.Exit(1)
+			}
+			return
+		}
 
 		connMgr, err := connector.Open(*dbDir, connector.Options{
 			MaxOpenConns: *maxConns,

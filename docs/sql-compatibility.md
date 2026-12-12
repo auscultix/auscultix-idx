@@ -136,3 +136,26 @@ INSERT INTO rules (id, target, contains, window, group_by, after) VALUES ('takeo
 - Restarts: the checkpoint also records the first row the open windows still need; after a restart (clean or not) those rows are read again without writing alerts, so the state is the same as before.
 - Changing a rule resets only that rule's open windows. Rule errors (bad window, `count` without `window`, unknown steps in `after`, no time column) are reported in the matcher status.
 - Cost: about 0.7 µs per match fed to rules over time (10,000 groups); groups with nothing left in their window are dropped, and at most 100,000 groups per rule are kept (the oldest go first).
+
+## Foreign keys
+
+```sql
+CREATE TABLE scans (id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, ...);
+CREATE TABLE findings (..., component_id INTEGER,
+  FOREIGN KEY (component_id) REFERENCES components ON DELETE SET NULL);
+```
+
+- `ON DELETE CASCADE` deletes the rows pointing at a deleted row (and so on down), `SET NULL` clears the column, `NO ACTION` / `RESTRICT` (the default) refuses the delete while rows point at it.
+- A delete with such work runs as one transaction (inside an open transaction it is part of it), so it happens entirely or not at all.
+- Without a column, `REFERENCES t` means t's primary key. Single-column keys only; `ON UPDATE` accepts only `NO ACTION` / `RESTRICT`; `SET DEFAULT` is refused.
+- Not checked: that an inserted or updated row points at an existing row.
+
+## Indexes over several columns, unique indexes
+
+- `CREATE INDEX ix ON t(a, b)` indexes `a`; rows are always checked against the whole condition, so the index narrows the search.
+- `CREATE UNIQUE INDEX ux ON t(a, b)` adds a UNIQUE constraint over the columns after checking the rows already there (duplicates: refused). It is kept in the catalog like a table's `UNIQUE (a, b)`.
+
+## Talking over standard input/output
+
+`auscultix-idx serve -stdio -db <dir>` answers the framed RPC (see the clients) on its standard input and output, with no network port and no token, and ends when its input closes. Frames are never compressed in this mode, so a client needs no zstd. `clients/python` has `AuscultixPipeClient`, which starts the engine this way. Useful where local TCP connections are unreliable or unwanted (a desktop app that owns its data).

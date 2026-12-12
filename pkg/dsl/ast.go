@@ -249,11 +249,21 @@ type SimpleStmt struct {
 }
 
 type ColumnDef struct {
-	Name       string `json:"name"`
-	Type       string `json:"type"`
-	NotNull    bool   `json:"notNull,omitempty"`
-	HasDefault bool   `json:"hasDefault,omitempty"`
-	Default    string `json:"default,omitempty"` // literal, or CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME
+	Name       string      `json:"name"`
+	Type       string      `json:"type"`
+	NotNull    bool        `json:"notNull,omitempty"`
+	HasDefault bool        `json:"hasDefault,omitempty"`
+	Default    string      `json:"default,omitempty"` // literal, or CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME
+	Ref        *ForeignKey `json:"ref,omitempty"`
+}
+
+// ForeignKey: the column holds a key of another table. OnDelete is what happens to this
+// row when that row goes: CASCADE (delete it), SET NULL, or NO ACTION / RESTRICT (refuse
+// the delete while rows point at it).
+type ForeignKey struct {
+	Table    string `json:"table"`
+	Column   string `json:"column,omitempty"` // empty: the other table's primary key
+	OnDelete string `json:"onDelete,omitempty"`
 }
 
 type CreateTableStmt struct {
@@ -273,6 +283,8 @@ type CreateIndexStmt struct {
 	Name        string
 	Table       string
 	Column      string
+	Columns     []string // more than one column: (a, b, ...)
+	Unique      bool
 	IfNotExists bool
 }
 
@@ -452,6 +464,10 @@ func (p *parser) parseOne() (any, error) {
 			switch strings.ToUpper(p.toks[p.pos+1].val) {
 			case "INDEX":
 				return p.parseCreateIndex()
+			case "UNIQUE":
+				if p.pos+2 < len(p.toks) && strings.EqualFold(p.toks[p.pos+2].val, "INDEX") {
+					return p.parseCreateIndex()
+				}
 			case "FORMAT":
 				return p.parseCreateFormat()
 			case "PIPELINE":
@@ -533,6 +549,7 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 	st.Table = strings.ToLower(tblTok.val)
 
 	// Optional column definitions: (col1 TYPE1 [PRIMARY KEY AUTOINCREMENT|UNIQUE], ..., [PRIMARY KEY (c1,c2)], [UNIQUE (c1,c2)])
+	var fks []pendingFK
 	if p.matchUpper("(") {
 		for p.pos < len(p.toks) && p.peekUpper() != ")" {
 			if p.matchUpper(",") {
@@ -558,6 +575,28 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 				st.UniqueKeys = append(st.UniqueKeys, cols)
 				continue
 			}
+			if p.peekUpper() == "FOREIGN" {
+				p.next()
+				if !p.matchUpper("KEY") {
+					return nil, fmt.Errorf("expected KEY after FOREIGN")
+				}
+				cols, err := p.parseParenIdentList()
+				if err != nil {
+					return nil, err
+				}
+				if !p.matchUpper("REFERENCES") {
+					return nil, fmt.Errorf("expected REFERENCES after FOREIGN KEY (...)")
+				}
+				ref, err := p.parseReferences()
+				if err != nil {
+					return nil, err
+				}
+				if len(cols) != 1 {
+					return nil, fmt.Errorf("FOREIGN KEY over more than one column is not supported")
+				}
+				fks = append(fks, pendingFK{cols[0], ref})
+				continue
+			}
 
 			colTok, ok := p.next()
 			if !ok {
@@ -566,6 +605,7 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 			colName := strings.ToLower(colTok.val)
 			var notNull, hasDef bool
 			var defVal string
+			var ref *ForeignKey
 			colType := "STRING"
 			if nt, ok := p.peek(); ok && nt.val != "," && nt.val != ")" {
 				colType = strings.ToUpper(nt.val)
@@ -608,6 +648,13 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 						return nil, fmt.Errorf("column %s: %w", colName, err)
 					}
 					hasDef, defVal = !isNull, v
+				case "REFERENCES":
+					p.next()
+					r, err := p.parseReferences()
+					if err != nil {
+						return nil, fmt.Errorf("column %s: %w", colName, err)
+					}
+					ref = r
 				default:
 					return nil, fmt.Errorf("unexpected column constraint %q", ck)
 				}
@@ -618,10 +665,22 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 				NotNull:    notNull,
 				HasDefault: hasDef,
 				Default:    defVal,
+				Ref:        ref,
 			})
 		}
 		if err := p.expectSym(")"); err != nil {
 			return nil, err
+		}
+		for _, fk := range fks {
+			found := false
+			for i := range st.Columns {
+				if st.Columns[i].Name == fk.col {
+					st.Columns[i].Ref, found = fk.ref, true
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("FOREIGN KEY: no column %q", fk.col)
+			}
 		}
 	}
 
@@ -1273,10 +1332,71 @@ func (p *parser) parseParenIdentList() ([]string, error) {
 	return cols, nil
 }
 
+type pendingFK struct {
+	col string
+	ref *ForeignKey
+}
+
+// parseReferences reads "table [(col)] [ON DELETE action] [ON UPDATE action]" after REFERENCES.
+func (p *parser) parseReferences() (*ForeignKey, error) {
+	t, ok := p.next()
+	if !ok || t.kind == "sym" {
+		return nil, fmt.Errorf("expected a table after REFERENCES")
+	}
+	fk := &ForeignKey{Table: strings.ToLower(t.val), OnDelete: "NO ACTION"}
+	if p.peekUpper() == "(" {
+		cols, err := p.parseParenIdentList()
+		if err != nil {
+			return nil, err
+		}
+		if len(cols) != 1 {
+			return nil, fmt.Errorf("REFERENCES over more than one column is not supported")
+		}
+		fk.Column = cols[0]
+	}
+	for p.peekUpper() == "ON" {
+		p.next()
+		ev := p.peekUpper()
+		if ev != "DELETE" && ev != "UPDATE" {
+			return nil, fmt.Errorf("expected DELETE or UPDATE after ON")
+		}
+		p.next()
+		var act string
+		switch {
+		case p.matchUpper("CASCADE"):
+			act = "CASCADE"
+		case p.matchUpper("RESTRICT"):
+			act = "RESTRICT"
+		case p.matchUpper("SET"):
+			if p.matchUpper("NULL") {
+				act = "SET NULL"
+			} else if p.matchUpper("DEFAULT") {
+				return nil, fmt.Errorf("ON %s SET DEFAULT is not supported", ev)
+			} else {
+				return nil, fmt.Errorf("expected NULL after SET")
+			}
+		case p.matchUpper("NO"):
+			if !p.matchUpper("ACTION") {
+				return nil, fmt.Errorf("expected ACTION after NO")
+			}
+			act = "NO ACTION"
+		default:
+			return nil, fmt.Errorf("expected CASCADE, SET NULL, RESTRICT or NO ACTION")
+		}
+		if ev == "DELETE" {
+			fk.OnDelete = act
+		} else if act != "NO ACTION" && act != "RESTRICT" {
+			return nil, fmt.Errorf("ON UPDATE %s is not supported (keys are not changed in place)", act)
+		}
+	}
+	return fk, nil
+}
+
 func (p *parser) parseCreateIndex() (*CreateIndexStmt, error) {
 	p.next() // CREATE
+	unique := p.matchUpper("UNIQUE")
 	p.next() // INDEX
-	st := &CreateIndexStmt{}
+	st := &CreateIndexStmt{Unique: unique}
 	if p.matchUpper("IF") {
 		if !p.matchUpper("NOT") || !p.matchUpper("EXISTS") {
 			return nil, fmt.Errorf("expected IF NOT EXISTS")
@@ -1300,11 +1420,28 @@ func (p *parser) parseCreateIndex() (*CreateIndexStmt, error) {
 		return nil, err
 	}
 	col, err := p.parseColRef()
-	if err != nil || p.peekUpper() != ")" {
-		return nil, fmt.Errorf("CREATE INDEX expects a single column, path or expression (col)")
+	if err != nil {
+		return nil, fmt.Errorf("CREATE INDEX expects columns, a path or an expression: (col[, col...])")
 	}
-	p.next()
 	st.Column = col
+	st.Columns = []string{strings.ToLower(col)}
+	for p.matchUpper(",") {
+		t, ok := p.next()
+		if !ok || t.kind == "sym" {
+			return nil, fmt.Errorf("expected a column in CREATE INDEX")
+		}
+		st.Columns = append(st.Columns, strings.ToLower(t.val))
+	}
+	if err := p.expectSym(")"); err != nil {
+		return nil, err
+	}
+	if st.Unique {
+		for _, c := range st.Columns {
+			if isExprCol(c) || strings.Contains(c, "->") {
+				return nil, fmt.Errorf("CREATE UNIQUE INDEX takes plain columns")
+			}
+		}
+	}
 	return st, nil
 }
 

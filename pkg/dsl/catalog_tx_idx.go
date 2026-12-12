@@ -675,7 +675,16 @@ func (c *Catalog) execCreateIndex(s *CreateIndexStmt) (*Result, error) {
 		c.mu.Unlock()
 		return nil, fmt.Errorf("table %q does not exist", s.Table)
 	}
+	if s.Unique {
+		c.mu.Unlock()
+		return c.execCreateUniqueIndex(mt, s)
+	}
+	// More than one column: the first is indexed; rows are always checked against the
+	// whole condition, so the index only narrows the search.
 	col := strings.ToLower(s.Column)
+	if len(s.Columns) > 1 {
+		s.IfNotExists = true
+	}
 	for _, ex := range mt.spec.Indexes {
 		if ex == col {
 			c.mu.Unlock()
@@ -693,6 +702,55 @@ func (c *Catalog) execCreateIndex(s *CreateIndexStmt) (*Result, error) {
 	}
 	c.mu.Unlock()
 
+	if err := mt.initIndexes(); err != nil {
+		return nil, err
+	}
+	return &Result{Command: "CREATE INDEX", Affected: 1}, nil
+}
+
+// execCreateUniqueIndex adds a UNIQUE constraint over the columns, after checking the rows
+// already there.
+func (c *Catalog) execCreateUniqueIndex(mt *managedTable, s *CreateIndexStmt) (*Result, error) {
+	key := strings.Join(s.Columns, ",")
+	c.mu.Lock()
+	for _, uk := range append([][]string{mt.spec.PrimaryKey}, mt.spec.UniqueKeys...) {
+		if strings.Join(uk, ",") == key {
+			c.mu.Unlock()
+			if s.IfNotExists {
+				return &Result{Command: "CREATE INDEX"}, nil
+			}
+			return nil, fmt.Errorf("a unique index on %s(%s) already exists", s.Table, key)
+		}
+	}
+	c.mu.Unlock()
+	if err := c.acquireWriteLock(nil); err != nil {
+		return nil, err
+	}
+	docs, err := mt.target.AllDocs()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, d := range docs {
+		if kv, ok := compositeKeyValue(s.Columns, d); ok {
+			if seen[kv] {
+				return nil, fmt.Errorf("UNIQUE constraint failed: %s(%s) has duplicate rows", s.Table, key)
+			}
+			seen[kv] = true
+		}
+	}
+	c.mu.Lock()
+	mt.idxMu.Lock()
+	mt.spec.UniqueKeys = append(mt.spec.UniqueKeys, append([]string(nil), s.Columns...))
+	mt.idxMu.Unlock()
+	if err := c.persistLocked(); err != nil {
+		mt.idxMu.Lock()
+		mt.spec.UniqueKeys = mt.spec.UniqueKeys[:len(mt.spec.UniqueKeys)-1]
+		mt.idxMu.Unlock()
+		c.mu.Unlock()
+		return nil, err
+	}
+	c.mu.Unlock()
 	if err := mt.initIndexes(); err != nil {
 		return nil, err
 	}
@@ -1126,6 +1184,10 @@ func (c *Catalog) execUpdateRows(mt *managedTable, s *UpdateStmt, tx *TxState) (
 }
 
 func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) (*Result, error) {
+	return c.execDeleteTableDepth(mt, s, tx, 0)
+}
+
+func (c *Catalog) execDeleteTableDepth(mt *managedTable, s *DeleteStmt, tx *TxState, depth int) (*Result, error) {
 	if mt.target.IsAppendOnly() {
 		return nil, fmt.Errorf("append-only store is immutable (DELETE not allowed)")
 	}
@@ -1140,6 +1202,15 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 		return nil, err
 	}
 	cands = tx.overlayDocs(mt.spec.Name, cands, s.Where)
+	matched := cands[:0:0]
+	for _, d := range cands {
+		if s.Where == nil || evalExpr(d, s.Where) {
+			matched = append(matched, d)
+		}
+	}
+	if err := c.deleteActions(mt, matched, tx, depth); err != nil { // before the rows go
+		return nil, err
+	}
 
 	mt.idxMu.Lock()
 	defer mt.idxMu.Unlock()
@@ -1151,10 +1222,7 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 
 	affected := 0
 	var gone []segment.Document
-	for _, d := range cands {
-		if s.Where != nil && !evalExpr(d, s.Where) {
-			continue
-		}
+	for _, d := range matched {
 		if stagedMode {
 			if d.ID >= synthIDBase {
 				stage.deleteStagedDoc(mt, d.ID)

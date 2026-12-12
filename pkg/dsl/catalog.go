@@ -387,7 +387,17 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 			if err := c.resolveSubqueries(s.Where, tx); err != nil {
 				return nil, err
 			}
-			res, execErr = c.execOnTableTx(s.Table, s, tx)
+			if !tx.IsActive() && c.hasReferencing(s.Table) { // foreign keys: all or nothing
+				tx.begin()
+				res, execErr = c.execOnTableTx(s.Table, s, tx)
+				if execErr != nil {
+					_ = c.rollbackTx(tx)
+				} else if _, err := c.commitTx(tx); err != nil {
+					execErr = err
+				}
+			} else {
+				res, execErr = c.execOnTableTx(s.Table, s, tx)
+			}
 		case *SimpleStmt:
 			res, execErr = c.execOnTableTx(s.Table, s, tx)
 		default:
@@ -647,6 +657,8 @@ func (c *Catalog) execOnTableTx(table string, st any, tx *TxState) (*Result, err
 			mt.signal()
 		}
 		return res, err
+	case *fkDelete:
+		return c.execDeleteTableDepth(mt, s.DeleteStmt, tx, s.depth)
 	case *DeleteStmt:
 		res, err := c.execDeleteTable(mt, s, tx)
 		if err == nil && (tx == nil || !tx.IsActive()) {
