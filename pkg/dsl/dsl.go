@@ -115,12 +115,10 @@ func (a AppendTarget) Get(id uint64) (*segment.Document, bool, error) { return a
 func (a AppendTarget) GetByKey(k string) (*segment.Document, bool, error) {
 	return nil, false, fmt.Errorf("append-only store does not support key lookup")
 }
-func (a AppendTarget) DeleteMany(ids []uint64) error {
-	return fmt.Errorf("append-only store is immutable (DELETE not allowed)")
-}
-func (a AppendTarget) Delete(id uint64) error {
-	return fmt.Errorf("append-only store is immutable (DELETE not allowed)")
-}
+
+// DeleteMany removes rows (retention): an append-only table never changes a row, but old rows can go.
+func (a AppendTarget) DeleteMany(ids []uint64) error { return a.L.DeleteMany(ids) }
+func (a AppendTarget) Delete(id uint64) error        { return a.L.DeleteMany([]uint64{id}) }
 func (a AppendTarget) DeleteByKey(k string) error {
 	return fmt.Errorf("append-only store is immutable (DELETE not allowed)")
 }
@@ -145,7 +143,7 @@ func (a AppendTarget) SegmentsSnapshot() ([]*segment.Reader, []segment.Document)
 	return a.L.SegmentsSnapshot()
 }
 func (a AppendTarget) Flush() error          { return a.L.Seal() }
-func (a AppendTarget) Compact() error        { return a.L.Seal() }
+func (a AppendTarget) Compact() error        { return a.L.Compact() }
 func (a AppendTarget) Verify() (bool, error) { return a.L.VerifyIntegrity() }
 func (a AppendTarget) Stats() store.Stats    { return a.L.Stats() }
 

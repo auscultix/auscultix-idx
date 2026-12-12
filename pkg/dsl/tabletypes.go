@@ -35,7 +35,11 @@ var tableTypes = map[string]struct {
 	"timeseries": {"append_only", "hybrid", "batch", "none"},
 	"document":   {"mutable", "hybrid", "", "none"},
 	"raw":        {"append_only", "row", "batch", "none"},
+	"stream":     {"append_only", "row", "batch", "none"}, // like log, but old rows can be deleted (retention)
 }
+
+// deletable: append-only tables whose old rows can be deleted. Rows are still never changed.
+func (s TableSpec) deletable() bool { return s.Type == "stream" }
 
 // applyTableType fills unset storage options from the type and checks the type's rules.
 func applyTableType(spec *TableSpec, opts map[string]string) error {
@@ -47,7 +51,7 @@ func applyTableType(spec *TableSpec, opts map[string]string) error {
 	}
 	def, ok := tableTypes[spec.Type]
 	if !ok {
-		return fmt.Errorf("unsupported table type %q (want record, log, analytics, search, kv, timeseries, document or raw)", spec.Type)
+		return fmt.Errorf("unsupported table type %q (want record, log, analytics, search, kv, timeseries, document, raw or stream)", spec.Type)
 	}
 	if opts["mode"] == "" && opts["engine"] == "" {
 		spec.Mode = def.mode

@@ -42,6 +42,7 @@ type ChainLink struct {
 	PrevHash string `json:"prevHash"`
 	PartHash string `json:"partHash"`
 	DocCount int    `json:"docCount"`
+	Dropped  bool   `json:"dropped,omitempty"` // every record removed and the part's files deleted (see retention.go)
 }
 
 type RecordInput struct {
@@ -79,6 +80,10 @@ type Log struct {
 	parts       []*segment.Reader
 	partSeq     int
 	chain       []ChainLink
+
+	dead     map[uint64]bool // removed records (retention.go)
+	delF     *os.File
+	delDirty bool
 }
 
 func Open(dir string, opts Options) (*Log, error) {
@@ -200,9 +205,14 @@ func Open(dir string, opts Options) (*Log, error) {
 		}
 	}
 
+	if err := l.loadDeleted(); err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
 	walPath := filepath.Join(dir, fmt.Sprintf("append-%06d.wal", l.partSeq+1))
 	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
+		_ = l.delF.Close()
 		cleanupOnErr()
 		return nil, err
 	}
@@ -239,6 +249,10 @@ func (l *Log) Close() error {
 	if l.walF != nil {
 		_ = l.walF.Close()
 		l.walF = nil
+	}
+	if l.delF != nil {
+		_ = l.delF.Close()
+		l.delF = nil
 	}
 	for _, r := range l.parts {
 		r.Close()
@@ -288,6 +302,9 @@ func (l *Log) Sync() error {
 	if l.opts.SyncPolicy != fsutil.SyncBatch && l.opts.SyncPolicy != fsutil.SyncAlways {
 		l.markDurable(l.LastID())
 		return nil
+	}
+	if err := l.syncDeleted(); err != nil {
+		return err
 	}
 	l.syncMu.Lock()
 	defer l.syncMu.Unlock()
@@ -489,6 +506,15 @@ func (l *Log) runSeal(job *sealJob) error {
 		l.retryWALs = job.wals
 		l.sealErr = err
 	} else {
+		if len(l.dead) > 0 { // removed while the part was being written
+			var ids []uint64
+			for id := range l.dead {
+				if id >= r.MinDocID && id <= r.MaxDocID {
+					ids = append(ids, id)
+				}
+			}
+			_ = r.MarkDeletedMany(ids)
+		}
 		l.parts = append(l.parts, r)
 		l.memDocs = append([]segment.Document(nil), l.memDocs[l.frozenN:]...)
 		_ = os.Remove(filepath.Join(l.dir, "append.wal"))
@@ -512,6 +538,10 @@ func (l *Log) VerifyIntegrity() (bool, error) {
 		if link.PrevHash != prev {
 			return false, fmt.Errorf("chain break at %s: prev=%s want=%s", link.PartID, link.PrevHash, prev)
 		}
+		if link.Dropped { // removed by retention: its recorded hash links the next part
+			prev = link.PartHash
+			continue
+		}
 		got, err := hashPartDir(filepath.Join(l.dir, "parts", link.PartID), prev)
 		if err != nil {
 			return false, err
@@ -531,12 +561,12 @@ func (l *Log) Get(seqID uint64) (*segment.Document, bool, error) {
 }
 
 func (l *Log) getLocked(seqID uint64) (*segment.Document, bool, error) {
-	if len(l.memDocs) > 0 {
-		idx := sort.Search(len(l.memDocs), func(i int) bool { return l.memDocs[i].ID >= seqID })
-		if idx < len(l.memDocs) && l.memDocs[idx].ID == seqID {
-			cp := l.memDocs[idx]
-			return &cp, true, nil
-		}
+	if l.dead[seqID] {
+		return nil, false, nil
+	}
+	if idx, ok := l.memIndexOf(seqID); ok {
+		cp := l.memDocs[idx]
+		return &cp, true, nil
 	}
 	for i := len(l.parts) - 1; i >= 0; i-- {
 		if d, ok, err := l.parts[i].GetDoc(seqID); err == nil && ok {
@@ -679,6 +709,15 @@ func (l *Log) SearchTerms(terms []string, limit int, loadPayload bool) ([]store.
 }
 
 func (l *Log) hitsLocked(result []posting.Entry, limit int, loadPayload bool) ([]store.SearchHit, error) {
+	if len(l.dead) > 0 {
+		live := make([]posting.Entry, 0, len(result))
+		for _, e := range result {
+			if !l.dead[e.DocID] {
+				live = append(live, e)
+			}
+		}
+		result = live
+	}
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Freq != result[j].Freq {
 			return result[i].Freq > result[j].Freq
@@ -701,13 +740,10 @@ func (l *Log) hitsLocked(result []posting.Entry, limit int, loadPayload bool) ([
 	docMap := make(map[uint64]*segment.Document, len(result))
 	var needIDs []uint64
 	for _, e := range result {
-		if len(l.memDocs) > 0 {
-			idx := sort.Search(len(l.memDocs), func(i int) bool { return l.memDocs[i].ID >= e.DocID })
-			if idx < len(l.memDocs) && l.memDocs[idx].ID == e.DocID {
-				cp := l.memDocs[idx]
-				docMap[e.DocID] = &cp
-				continue
-			}
+		if idx, ok := l.memIndexOf(e.DocID); ok {
+			cp := l.memDocs[idx]
+			docMap[e.DocID] = &cp
+			continue
 		}
 		needIDs = append(needIDs, e.DocID)
 	}
@@ -754,7 +790,7 @@ func (l *Log) AllDocs() ([]segment.Document, error) {
 		}
 		out = append(out, live...)
 	}
-	out = append(out, l.memDocs...)
+	out = append(out, l.liveMem()...)
 	return out, nil
 }
 
@@ -767,7 +803,7 @@ func (l *Log) SegmentsSnapshot() ([]*segment.Reader, []segment.Document) {
 			cp = append(cp, p)
 		}
 	}
-	return cp, append([]segment.Document(nil), l.memDocs...)
+	return cp, l.liveMem()
 }
 
 func (l *Log) Stats() store.Stats {
@@ -780,11 +816,13 @@ func (l *Log) Stats() store.Stats {
 		SegmentCount: len(l.parts),
 	}
 	for _, d := range l.memDocs {
-		st.TotalDocs++
+		if !l.dead[d.ID] {
+			st.TotalDocs++
+		}
 		st.RawBytes += int64(len(d.Payload))
 	}
 	for _, p := range l.parts {
-		st.TotalDocs += p.Meta.DocCount
+		st.TotalDocs += p.Meta.DocCount - p.DeadCount()
 		st.TotalTerms += p.Meta.TermCount
 		st.RawBytes += p.Meta.RawBytes
 		st.CompressedBytes += p.Meta.CompressedBytes
@@ -910,8 +948,10 @@ func (l *Log) ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool
 	out := make([]segment.Document, 0, len(ids))
 	var need []uint64
 	for _, id := range ids {
-		idx := sort.Search(len(l.memDocs), func(i int) bool { return l.memDocs[i].ID >= id })
-		if idx < len(l.memDocs) && l.memDocs[idx].ID == id {
+		if l.dead[id] {
+			continue
+		}
+		if idx, ok := l.memIndexOf(id); ok {
 			out = append(out, l.memDocs[idx])
 		} else {
 			need = append(need, id)
@@ -932,8 +972,10 @@ func (l *Log) GetMany(ids []uint64) ([]segment.Document, error) {
 	out := make([]segment.Document, 0, len(ids))
 	var need []uint64
 	for _, id := range ids {
-		idx := sort.Search(len(l.memDocs), func(i int) bool { return l.memDocs[i].ID >= id })
-		if idx < len(l.memDocs) && l.memDocs[idx].ID == id {
+		if l.dead[id] {
+			continue
+		}
+		if idx, ok := l.memIndexOf(id); ok {
 			out = append(out, l.memDocs[idx])
 		} else {
 			need = append(need, id)

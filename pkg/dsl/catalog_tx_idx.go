@@ -1215,8 +1215,8 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 }
 
 func (c *Catalog) execDeleteTableDepth(mt *managedTable, s *DeleteStmt, tx *TxState, depth int) (*Result, error) {
-	if mt.target.IsAppendOnly() {
-		return nil, fmt.Errorf("append-only store is immutable (DELETE not allowed)")
+	if mt.target.IsAppendOnly() && !mt.spec.deletable() {
+		return nil, fmt.Errorf("append-only store is immutable (DELETE not allowed; a stream table allows deleting old rows)")
 	}
 	if err := c.acquireWriteLock(tx); err != nil {
 		return nil, err

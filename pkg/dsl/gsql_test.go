@@ -325,3 +325,23 @@ func TestSequence(t *testing.T) {
 	expectRows(t, cat, `SELECT id FROM raw WHERE v='d'`, nil, nil, [][]any{{int64(501)}})
 	expectRows(t, cat, `SELECT seq FROM sqlite_sequence WHERE name='raw'`, nil, nil, [][]any{{int64(501)}})
 }
+
+func TestStreamTable(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE raw (id INTEGER PRIMARY KEY AUTOINCREMENT, rid INTEGER NOT NULL, data BLOB NOT NULL) WITH (type=stream)`)
+	mustExec(t, cat, `CREATE INDEX ix_raw ON raw(rid, id)`)
+	mustExec(t, cat, `INSERT INTO raw(rid, data) VALUES (1,'a'),(2,'b'),(1,'c'),(2,'d'),(1,'e')`)
+	mustExec(t, cat, `DELETE FROM raw WHERE rid=? AND id<=?`, int64(1), int64(3))
+	expectRows(t, cat, `SELECT id, data FROM raw ORDER BY id`, nil, nil, [][]any{{int64(2), "b"}, {int64(4), "d"}, {int64(5), "e"}})
+	expectRows(t, cat, `SELECT count(*) FROM raw WHERE rid=1`, nil, nil, [][]any{{int64(1)}})
+	if _, err := cat.Exec(`UPDATE raw SET data='x' WHERE id=2`); err == nil {
+		t.Fatal("UPDATE accepted on a stream table")
+	}
+	mustExec(t, cat, `INSERT INTO raw(rid, data) VALUES (3,'f')`)
+	expectRows(t, cat, `SELECT max(id) FROM raw`, nil, nil, [][]any{{int64(6)}})
+	mustExec(t, cat, `CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT) WITH (type=log)`)
+	mustExec(t, cat, `INSERT INTO audit(msg) VALUES ('x')`)
+	if _, err := cat.Exec(`DELETE FROM audit`); err == nil {
+		t.Fatal("DELETE accepted on a log table")
+	}
+}

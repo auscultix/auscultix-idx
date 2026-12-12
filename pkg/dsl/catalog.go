@@ -33,7 +33,7 @@ type TableSpec struct {
 	PrimaryKey []string    `json:"primaryKey,omitempty"`
 	UniqueKeys [][]string  `json:"uniqueKeys,omitempty"`
 	Indexes    []string    `json:"indexes,omitempty"`
-	Type       string      `json:"type,omitempty"`     // purpose: record, log, analytics, search, kv, timeseries
+	Type       string      `json:"type,omitempty"`     // purpose: record, log, analytics, search, kv, timeseries, document, raw, stream
 	FullText   string      `json:"fulltext,omitempty"` // "all", "none" or a comma list of columns
 	TimeCol    string      `json:"timeCol,omitempty"`  // timeseries
 	Parse      string      `json:"parse,omitempty"`    // format of the payload, for pipelines (raw)

@@ -11,6 +11,7 @@
     |---|---|---|---|
     | `record` | mutable, hybrid (rows + column chunks) | none | look-ups through the primary key and `CREATE INDEX` columns |
     | `log` | append-only, row, batched fsync | none | no UPDATE/DELETE, hash-chained parts (`VERIFY`) |
+    | `stream` | append-only, row, batched fsync | none | rows never change (no UPDATE), but DELETE removes old rows: ids go to `deleted.log` and are hidden from reads; `COMPACT` drops the files of the oldest parts once all their rows are gone (their chain links stay, so `VERIFY` still passes). For write-once data with retention, e.g. received traffic: about 2x the inserts/s of a default table |
     | `analytics` | mutable, columnar | none | zone-map aggregates |
     | `search` | mutable, hybrid | all text columns, or `fulltext='a,b'` | |
     | `kv` | mutable, row | none | exactly one PRIMARY KEY column |
