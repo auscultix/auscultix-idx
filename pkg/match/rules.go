@@ -293,3 +293,13 @@ func (s *Set) Match(get func(target string) ([]byte, bool), rec any, emit func(H
 		emit(Hit{Rule: s.rules[c.id].r, End: c.end})
 	}
 }
+
+// Rule returns the rule with this id (nil when there is none).
+func (s *Set) Rule(id string) *Rule {
+	for i := range s.rules {
+		if s.rules[i].r.ID == id {
+			return s.rules[i].r
+		}
+	}
+	return nil
+}

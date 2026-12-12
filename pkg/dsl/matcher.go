@@ -17,6 +17,22 @@ package dsl
 //	nocase    1/true: contains and regex ignore ASCII case
 //	cond      a SQL condition on the row, e.g. dev = 'pump' AND len > 1000
 //	enabled   0/false switches a rule off
+//	alert     0/false: no alert of its own (a step that only feeds sequences)
+//
+// Rules over time (need the source's time: option time='col', else a timeseries table's
+// time column; numbers in s/ms/us/ns or dates):
+//
+//	window    how far back to look: 90 (seconds), 30s, 5m, 1h, 1d
+//	group_by  columns that make a group, e.g. src or src,dst (default: one group)
+//	count     alert when this many matches fall in the window, per group
+//	distinct  with count: alert when this many different values of the column are seen
+//	after     rule ids that must match first, in this order, within the window of the
+//	          first; this rule's match completes the sequence (e.g. 'login_fail,login_ok')
+//
+// Their alerts carry first_id (the record that opened it), count, grp (the group values,
+// comma separated), first_time and last_time; src_id is the record that completed it. A
+// rule over time fires once and starts over for that group. After a restart the records that
+// may still be inside a window are read again, without alerts, to rebuild the state.
 //
 // Alert rows get rule_id, src_id, end (offset just past the match), the kept source columns
 // and the listed rule columns (name and severity by default, when the rules have them).
@@ -46,6 +62,7 @@ type MatcherSpec struct {
 	Keep     []string `json:"keep,omitempty"`
 	RuleCols []string `json:"ruleCols,omitempty"`
 	Start    string   `json:"start,omitempty"`
+	Time     string   `json:"time,omitempty"` // time column for rules over time
 	Batch    int      `json:"batch,omitempty"`
 }
 
@@ -57,6 +74,9 @@ type MatcherStatus struct {
 	Rules      int    // rules in use
 	BadRules   int    // rules left out (see LastRuleError)
 	Unfiltered int    // rules with no literal to prefilter on (checked on every row)
+	Temporal   int    // rules over time
+	Groups     int    // open windows and partial sequences
+	NoTime     uint64 // matches skipped by rules over time: the row's time was missing or unreadable
 	Checked    uint64 // rows checked since open
 	Alerts     uint64 // alerts written since open
 	State      string
@@ -76,6 +96,10 @@ type matcher struct {
 	// alerts already written for the row a crash interrupted (rule ids), skipped once
 	resumeSrc   uint64
 	resumeRules map[string]bool
+	corr        *match.Correlator
+	silent      map[string]bool
+	timeCol     string
+	quietUpTo   uint64 // rows up to here only rebuild the state (no alerts)
 }
 
 func (c *Catalog) matcherCkpt(name string) string {
@@ -90,10 +114,16 @@ func truthy(v string) bool {
 	return false
 }
 
+type ruleExtras struct {
+	temporal map[string]*match.Temporal
+	silent   map[string]bool
+}
+
 // compileRuleRows turns rule rows into a rule set.
-func compileRuleRows(docs []segment.Document) (*match.Set, []error) {
+func compileRuleRows(docs []segment.Document, hasTime bool) (*match.Set, ruleExtras, []error) {
 	var rules []*match.Rule
 	var errs []error
+	ex := ruleExtras{temporal: map[string]*match.Temporal{}, silent: map[string]bool{}}
 	for _, d := range docs {
 		if v, ok := docField(d, "enabled"); ok && strings.TrimSpace(v) != "" && !truthy(v) {
 			continue
@@ -105,6 +135,21 @@ func compileRuleRows(docs []segment.Document) (*match.Set, []error) {
 			}
 		}
 		r := &match.Rule{ID: id, Data: d}
+		tp, terr := temporalOf(d)
+		if terr != nil {
+			errs = append(errs, fmt.Errorf("rule %s: %v", id, terr))
+			continue
+		}
+		if tp.Kind() != "" {
+			if !hasTime {
+				errs = append(errs, fmt.Errorf("rule %s: a rule over time needs the matcher's time column (time='col')", id))
+				continue
+			}
+			ex.temporal[id] = tp
+		}
+		if v, ok := docField(d, "alert"); ok && strings.TrimSpace(v) != "" && !truthy(v) {
+			ex.silent[id] = true
+		}
 		nocase := false
 		if v, ok := docField(d, "nocase"); ok {
 			nocase = truthy(v)
@@ -162,8 +207,68 @@ func compileRuleRows(docs []segment.Document) (*match.Set, []error) {
 		rules = append(rules, r)
 	}
 	sort.SliceStable(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
+	have := map[string]bool{}
+	for _, r := range rules {
+		have[r.ID] = true
+	}
+	for id, tp := range ex.temporal {
+		for _, step := range tp.After {
+			if !have[step] {
+				errs = append(errs, fmt.Errorf("rule %s: step %q is not a rule", id, step))
+			}
+		}
+	}
 	set, cerrs := match.Compile(rules)
-	return set, append(errs, cerrs...)
+	return set, ex, append(errs, cerrs...)
+}
+
+// temporalOf reads the time columns of a rule row.
+func temporalOf(d segment.Document) (*match.Temporal, error) {
+	tp := &match.Temporal{}
+	list := func(v string) []string {
+		var out []string
+		for _, x := range strings.Split(v, ",") {
+			if x = strings.TrimSpace(x); x != "" {
+				out = append(out, x)
+			}
+		}
+		return out
+	}
+	if v, ok := docField(d, "window"); ok && strings.TrimSpace(v) != "" {
+		w, err := match.ParseWindow(v)
+		if err != nil {
+			return nil, err
+		}
+		tp.Window = w
+	}
+	if v, ok := docField(d, "group_by"); ok {
+		for _, c := range list(v) {
+			tp.GroupBy = append(tp.GroupBy, strings.ToLower(c))
+		}
+	}
+	if v, ok := docField(d, "count"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("count %q: want a whole number >= 1", v)
+		}
+		tp.Count = n
+	}
+	if v, ok := docField(d, "distinct"); ok && strings.TrimSpace(v) != "" {
+		tp.Distinct = strings.ToLower(strings.TrimSpace(v))
+		if tp.Count < 1 {
+			return nil, fmt.Errorf("distinct needs count")
+		}
+	}
+	if v, ok := docField(d, "after"); ok {
+		tp.After = list(v)
+	}
+	if tp.Kind() != "" && tp.Window <= 0 {
+		return nil, fmt.Errorf("count, distinct and after need a window")
+	}
+	if len(tp.After) > 0 && (tp.Count > 1 || tp.Distinct != "") {
+		return nil, fmt.Errorf("a rule is either a sequence (after) or a count, not both")
+	}
+	return tp, nil
 }
 
 // reloadRules compiles the rules table if it changed; the old set stays on errors.
@@ -186,9 +291,12 @@ func (m *matcher) reloadRules(rulesMt *managedTable) {
 		m.status.RuleError = err.Error()
 		return
 	}
-	set, errs := compileRuleRows(docs)
+	set, ex, errs := compileRuleRows(docs, m.timeCol != "")
 	m.set, m.rulesSig = set, newSig
+	m.corr.SetRules(ex.temporal)
+	m.silent = ex.silent
 	m.status.Rules, m.status.BadRules, m.status.Unfiltered = set.Rules, len(errs), set.Unfiltered
+	m.status.Temporal = len(ex.temporal)
 	m.status.RuleError = ""
 	if len(errs) > 0 {
 		m.status.RuleError = errs[0].Error()
@@ -214,10 +322,22 @@ func (c *Catalog) startMatcherLocked(spec MatcherSpec) error {
 	if spec.Into == spec.From || spec.Into == spec.Rules {
 		return fmt.Errorf("matcher %s: alerts must go to another table", spec.Name)
 	}
-	m := &matcher{spec: spec, c: c, status: MatcherStatus{Name: spec.Name, State: "running"}}
-	ckpt := uint64(0)
+	m := &matcher{spec: spec, c: c, status: MatcherStatus{Name: spec.Name, State: "running"}, corr: match.NewCorrelator()}
+	m.timeCol = spec.Time
+	if m.timeCol == "" {
+		m.timeCol = src.spec.TimeCol
+	}
+	m.timeCol = strings.ToLower(m.timeCol)
+	// checkpoint: "<last row done> [<first row the window state needs>]"
+	ckpt, hold := uint64(0), uint64(0)
 	if raw, err := os.ReadFile(c.matcherCkpt(spec.Name)); err == nil {
-		ckpt, _ = strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+		parts := strings.Fields(string(raw))
+		if len(parts) > 0 {
+			ckpt, _ = strconv.ParseUint(parts[0], 10, 64)
+		}
+		if len(parts) > 1 {
+			hold, _ = strconv.ParseUint(parts[1], 10, 64)
+		}
 	}
 	if dst.target.IsAppendOnly() { // alerts newer than the checkpoint: a crash came before saving it
 		last := targetDurable(dst.target)
@@ -237,7 +357,11 @@ func (c *Catalog) startMatcherLocked(spec MatcherSpec) error {
 	}
 	m.status.Checkpoint = ckpt
 	m.reloadRules(rulesMt)
-	m.stop = c.follow(src, ckpt, spec.Batch, func(docs []segment.Document) (uint64, error) {
+	from := ckpt
+	if hold > 0 && hold <= ckpt { // read the rows still inside a window again, quietly
+		from, m.quietUpTo = hold-1, ckpt
+	}
+	m.stop = c.follow(src, from, spec.Batch, func(docs []segment.Document) (uint64, error) {
 		m.reloadRules(rulesMt)
 		return m.process(src, dst, docs)
 	}, func(err error) {
@@ -251,15 +375,42 @@ func (c *Catalog) startMatcherLocked(spec MatcherSpec) error {
 
 func (m *matcher) process(src, dst *managedTable, docs []segment.Document) (uint64, error) {
 	m.mu.Lock()
-	set := m.set
+	set, silent := m.set, m.silent
 	m.mu.Unlock()
 	keepSet := map[string]bool{}
 	for _, k := range m.spec.Keep {
 		keepSet[k] = true
 	}
+	cols := m.spec.RuleCols
+	if len(cols) == 0 {
+		cols = []string{"name", "severity"}
+	}
 	var alerts []segment.Document
+	var noTime uint64
 	for _, d := range docs {
 		d := d
+		quiet := d.ID <= m.quietUpTo
+		alert := func(ruleID string, rd segment.Document, f map[string]string) {
+			if quiet || (d.ID == m.resumeSrc && m.resumeRules[ruleID]) {
+				return
+			}
+			f["rule_id"], f["src_id"] = ruleID, strconv.FormatUint(d.ID, 10)
+			for _, k := range m.spec.Keep {
+				if v, ok := docField(d, k); ok {
+					f[k] = v
+				}
+			}
+			for _, k := range cols {
+				if v, ok := docField(rd, k); ok {
+					name := k
+					if keepSet[k] || reservedAlertCol[name] {
+						name = "rule_" + k
+					}
+					f[name] = v
+				}
+			}
+			alerts = append(alerts, segment.Document{Fields: f})
+		}
 		get := func(target string) ([]byte, bool) {
 			if target == "" {
 				return d.Payload, d.Payload != nil
@@ -267,34 +418,49 @@ func (m *matcher) process(src, dst *managedTable, docs []segment.Document) (uint
 			v, ok := docField(d, target)
 			return []byte(v), ok
 		}
+		var rowTime int64
+		var rawTime string
+		timeOK := false
+		if m.timeCol != "" {
+			if v, ok := docField(d, m.timeCol); ok {
+				rawTime = v
+				rowTime, timeOK = match.ParseTime(v)
+			}
+		}
+		ruleData := map[string]segment.Document{}
 		set.Match(get, d, func(h match.Hit) {
-			if d.ID == m.resumeSrc && m.resumeRules[h.Rule.ID] {
+			rd := h.Rule.Data.(segment.Document)
+			ruleData[h.Rule.ID] = rd
+			overTime := m.corr.Temporal(h.Rule.ID)
+			if !overTime && !silent[h.Rule.ID] {
+				f := map[string]string{}
+				if h.End >= 0 {
+					f["end"] = strconv.Itoa(h.End)
+				}
+				alert(h.Rule.ID, rd, f)
+			}
+			if !overTime && !m.corr.Steps(h.Rule.ID) {
 				return
 			}
-			f := map[string]string{"rule_id": h.Rule.ID, "src_id": strconv.FormatUint(d.ID, 10)}
-			if h.End >= 0 {
-				f["end"] = strconv.Itoa(h.End)
+			if !timeOK {
+				noTime++
+				return
 			}
-			for _, k := range m.spec.Keep {
-				if v, ok := docField(d, k); ok {
-					f[k] = v
+			ev := match.Event{Rule: h.Rule.ID, Time: rowTime, ID: d.ID, Raw: rawTime,
+				Field: func(c string) string { v, _ := docField(d, c); return v }}
+			for _, fire := range m.corr.Feed(ev) {
+				rd, ok := ruleData[fire.Rule]
+				if !ok {
+					rd = m.ruleDoc(set, fire.Rule)
 				}
+				alert(fire.Rule, rd, map[string]string{
+					"first_id":   strconv.FormatUint(fire.FirstID, 10),
+					"count":      strconv.Itoa(fire.Count),
+					"grp":        strings.ReplaceAll(fire.Group, "\x00", ","),
+					"first_time": fire.FirstRaw,
+					"last_time":  fire.LastRaw,
+				})
 			}
-			rd := h.Rule.Data.(segment.Document)
-			cols := m.spec.RuleCols
-			if len(cols) == 0 {
-				cols = []string{"name", "severity"}
-			}
-			for _, k := range cols {
-				if v, ok := docField(rd, k); ok {
-					name := k
-					if keepSet[k] || name == "rule_id" || name == "src_id" || name == "end" {
-						name = "rule_" + k
-					}
-					f[name] = v
-				}
-			}
-			alerts = append(alerts, segment.Document{Fields: f})
 		})
 	}
 	if len(alerts) > 0 {
@@ -303,17 +469,42 @@ func (m *matcher) process(src, dst *managedTable, docs []segment.Document) (uint
 		}
 	}
 	upTo := docs[len(docs)-1].ID
-	if err := writeFileAtomic(m.c.matcherCkpt(m.spec.Name), strconv.FormatUint(upTo, 10)); err != nil {
-		return upTo, err
+	ck := strconv.FormatUint(upTo, 10)
+	if hold := m.corr.Hold(); hold > 0 {
+		ck += " " + strconv.FormatUint(hold, 10)
+	}
+	if upTo > m.quietUpTo || m.quietUpTo == 0 { // while replaying, the saved checkpoint stays ahead
+		if err := writeFileAtomic(m.c.matcherCkpt(m.spec.Name), ck); err != nil {
+			return upTo, err
+		}
 	}
 	m.mu.Lock()
-	m.resumeSrc, m.resumeRules = 0, nil
-	m.status.Checkpoint = upTo
+	if upTo > m.resumeSrc {
+		m.resumeSrc, m.resumeRules = 0, nil
+	}
+	if upTo > m.status.Checkpoint {
+		m.status.Checkpoint = upTo
+	}
 	m.status.Checked += uint64(len(docs))
 	m.status.Alerts += uint64(len(alerts))
+	m.status.NoTime += noTime
+	m.status.Groups = m.corr.Groups()
 	m.status.State, m.status.LastError = "running", ""
 	m.mu.Unlock()
 	return upTo, nil
+}
+
+var reservedAlertCol = map[string]bool{"rule_id": true, "src_id": true, "end": true, "first_id": true,
+	"count": true, "grp": true, "first_time": true, "last_time": true}
+
+// ruleDoc finds a rule's row by id (a sequence completed by one of its steps).
+func (m *matcher) ruleDoc(set *match.Set, id string) segment.Document {
+	if r := set.Rule(id); r != nil {
+		if d, ok := r.Data.(segment.Document); ok {
+			return d
+		}
+	}
+	return segment.Document{}
 }
 
 // MatcherStatuses reports every matcher, sorted by name.
@@ -395,6 +586,8 @@ func (p *parser) parseCreateMatcher() (*CreateMatcherStmt, error) {
 				if st.Spec.Start != "now" && st.Spec.Start != "beginning" {
 					return nil, fmt.Errorf("start must be now or beginning")
 				}
+			case "time":
+				st.Spec.Time = strings.ToLower(strings.TrimSpace(v))
 			case "batch":
 				n, err := strconv.Atoi(v)
 				if err != nil || n <= 0 {
@@ -402,7 +595,7 @@ func (p *parser) parseCreateMatcher() (*CreateMatcherStmt, error) {
 				}
 				st.Spec.Batch = n
 			default:
-				return nil, fmt.Errorf("unknown matcher option %q (want keep, rule_cols, start or batch)", k)
+				return nil, fmt.Errorf("unknown matcher option %q (want keep, rule_cols, start, time or batch)", k)
 			}
 		}
 	}

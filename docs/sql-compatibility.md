@@ -107,3 +107,32 @@ Column indexes and UNIQUE/PRIMARY KEY lookups of a table are kept in `index.bt`,
 - After a crash the file may still list rows deleted after its last commit. Lookups always re-check rows against the query, and a unique-key entry read from the file is confirmed against the row, so this never changes results.
 - Pages store the start their keys share once (index keys all begin with the column name). A key and its value are at most 1000 bytes; text values are indexed by their first 200 bytes (lookups stay a superset and rows are re-checked).
 - Measured (300,000 rows, four indexed columns plus a UNIQUE key, compared with the earlier in-memory indexes): open after a clean close 245 → 25 ms; indexes after a crash 4.1 s rebuild → about 15 ms catch-up (3,500 rows); memory after open 80 → 14 MB; writes 47k → 36–40k rows/s; file 82 MB (about a third of it free pages kept for reuse). The earlier `index.snap` file is removed on open.
+
+## Rules over time (windows and sequences)
+
+Rules in a matcher's rules table can look across rows as well as at one row. They need the source rows' time: `CREATE MATCHER ... WITH (time='ts')`, or a timeseries table's time column by default. Times can be numbers (seconds, milliseconds, microseconds or nanoseconds since 1970, told apart by size) or dates (`2026-12-12T09:00:00Z`, `2026-12-12 09:00:00`; without a zone, UTC).
+
+| rule column | meaning |
+|---|---|
+| `window` | how far back to look: `90` (seconds), `30s`, `5m`, `1h`, `1d` |
+| `group_by` | columns that form a group, e.g. `src` or `src,dst` (default: one group) |
+| `count` | alert when this many matches fall in the window, per group |
+| `distinct` | with `count`: alert when this many different values of the column are seen (one source reaching many ports) |
+| `after` | rule ids that must match first, in this order, within the window of the first; this rule's match completes the sequence |
+| `alert` | `0`: the rule writes no alert of its own (a step that only feeds sequences) |
+
+```sql
+INSERT INTO rules (id, target, contains, alert) VALUES ('fail', 'msg', 'login failed', 0), ('ok', 'msg', 'login ok', 0);
+INSERT INTO rules (id, target, contains, window, group_by, count) VALUES ('brute', 'msg', 'login failed', '60s', 'src', 5);
+INSERT INTO rules (id, cond, window, group_by, count, distinct) VALUES ('scan', 'dst_port > 0', '10s', 'src', 20, 'dst_port');
+INSERT INTO rules (id, target, contains, window, group_by, after) VALUES ('takeover', 'msg', 'config changed', '5m', 'usr', 'fail,ok');
+```
+
+- The single-row part of a rule (contains, regex, hex, cond, target) works as before and decides which rows count.
+- Alerts carry `first_id` (the row that opened the window or sequence), `src_id` (the row that completed it), `count`, `grp` (the group values, comma separated), `first_time` and `last_time`, plus the kept columns of the completing row.
+- A rule fires once and starts over for that group. Each group keeps one partial sequence; a repeat of the first step while only that step has been seen moves the start forward. A step may appear more than once (`after='a,a'`); one row advances a sequence by one step at most.
+- The window holds the matches within `window` of the newest time seen, so rows may arrive slightly out of order.
+- Rows whose time is missing or unreadable are left out of rules over time (counted in the matcher status as `NoTime`).
+- Restarts: the checkpoint also records the first row the open windows still need; after a restart (clean or not) those rows are read again without writing alerts, so the state is the same as before.
+- Changing a rule resets only that rule's open windows. Rule errors (bad window, `count` without `window`, unknown steps in `after`, no time column) are reported in the matcher status.
+- Cost: about 0.7 µs per match fed to rules over time (10,000 groups); groups with nothing left in their window are dropped, and at most 100,000 groups per rule are kept (the oldest go first).
