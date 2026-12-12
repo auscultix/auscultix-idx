@@ -203,6 +203,9 @@ func (c *Connector) dispatchRPC(ctx context.Context, logical *Connection, op byt
 		b, _ := json.Marshal(rpcGenericResp{OK: true})
 		return b
 
+	case opStream:
+		return c.dispatchStream(payload)
+
 	case opStats:
 		st := c.Stats()
 		b, _ := json.Marshal(rpcGenericResp{OK: true, Stats: &st})
