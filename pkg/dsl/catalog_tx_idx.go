@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/segment"
 )
 
@@ -259,8 +258,10 @@ func docContentSignature(d segment.Document) string {
 	return b.String()
 }
 
-func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, error) {
-	total := 0
+// applyCommitJournal applies a commit. seqAhead: a table's next number can no longer be told
+// from its rows (a row deleted for good, or a number handed out without a row), so catalog.json
+// must be written now; otherwise reopening finds the number again from the rows and the index.
+func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (total int, seqAhead bool, err error) {
 	for _, ent := range j.Entries {
 		c.mu.RLock()
 		mt, ok := c.tables[strings.ToLower(ent.Table)]
@@ -269,11 +270,34 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 			continue
 		}
 		mt.idxMu.Lock()
+		var putSeq map[string]bool
+		if col := mt.spec.AutoIncCol; col != "" {
+			putSeq = map[string]bool{}
+			var top uint64
+			for _, d := range ent.Puts {
+				if v, ok := docField(d, col); ok {
+					putSeq[v] = true
+					if n, err := strconv.ParseUint(v, 10, 64); err == nil && n > top {
+						top = n
+					}
+				}
+			}
+			if ent.NextSeq > top+1 {
+				seqAhead = true
+			}
+		}
 		if len(ent.Deletes) > 0 { // one read and one delete write for the whole set
 			cur, gerr := mt.target.GetMany(ent.Deletes)
 			if gerr != nil {
 				mt.idxMu.Unlock()
-				return total, gerr
+				return total, seqAhead, gerr
+			}
+			if putSeq != nil {
+				for _, d := range cur {
+					if v, ok := docField(d, mt.spec.AutoIncCol); ok && !putSeq[v] {
+						seqAhead = true
+					}
+				}
 			}
 			ids := make([]uint64, 0, len(cur))
 			for _, d := range cur {
@@ -282,7 +306,7 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 			}
 			if err := mt.target.DeleteMany(ids); err != nil {
 				mt.idxMu.Unlock()
-				return total, err
+				return total, seqAhead, err
 			}
 			total += len(ids)
 		}
@@ -293,7 +317,7 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 			existingDocs, err := mt.target.AllDocs()
 			if err != nil {
 				mt.idxMu.Unlock()
-				return total, err
+				return total, seqAhead, err
 			}
 			alreadyPut := len(existingDocs) - (ent.PreCount - len(ent.Deletes))
 			if alreadyPut > 0 {
@@ -314,7 +338,7 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 			newID, err := mt.target.PutDeferred(doc.Key, doc.Payload, doc.Fields)
 			if err != nil {
 				mt.idxMu.Unlock()
-				return total, err
+				return total, seqAhead, err
 			}
 			doc.ID = newID
 			mt.indexDocLocked(doc)
@@ -322,7 +346,7 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 		}
 		if err := mt.target.Sync(); err != nil { // durable before the journal is removed
 			mt.idxMu.Unlock()
-			return total, err
+			return total, seqAhead, err
 		}
 		mt.signal()
 		if ent.NextSeq > mt.spec.NextSeq {
@@ -330,31 +354,44 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 		}
 		mt.idxMu.Unlock()
 	}
-	return total, nil
+	return total, seqAhead, nil
 }
 
 func (c *Catalog) recoverCommitJournal() error {
-	raw, err := os.ReadFile(c.journalPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+	var j *commitJournal
+	legacy := false
+	raw, err := os.ReadFile(c.journalPath()) // left by an engine before the commit log
+	switch {
+	case err == nil:
+		j, legacy = &commitJournal{}, true
+		if err := json.Unmarshal(raw, j); err != nil {
+			return fmt.Errorf("corrupt tx_commit_journal.json: %w", err)
 		}
+	case !os.IsNotExist(err):
 		return fmt.Errorf("read tx_commit_journal.json: %w", err)
+	default:
+		if j, err = readTxLog(c.txLogPath()); err != nil {
+			return err
+		}
 	}
-	var j commitJournal
-	if err := json.Unmarshal(raw, &j); err != nil {
-		return fmt.Errorf("corrupt tx_commit_journal.json: %w", err)
+	if j != nil {
+		if _, _, err := c.applyCommitJournal(j, true); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		err = c.persistLocked()
+		c.mu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
-	if _, err := c.applyCommitJournal(&j, true); err != nil {
+	if legacy {
+		return os.Remove(c.journalPath())
+	}
+	if err := os.Truncate(c.txLogPath(), 0); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	c.mu.Lock()
-	err = c.persistLocked()
-	c.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return os.Remove(c.journalPath())
+	return nil
 }
 
 func (c *Catalog) commitTx(tx *TxState) (int, error) {
@@ -413,26 +450,27 @@ func (c *Catalog) commitTx(tx *TxState) (int, error) {
 		j.Entries = append(j.Entries, ent)
 	}
 
-	jRaw, err := json.Marshal(j)
-	if err != nil {
-		return 0, fmt.Errorf("marshal commit journal: %w", err)
-	}
-	if err := fsutil.WriteFileAtomic(c.journalPath(), jRaw, 0644); err != nil {
-		return 0, fmt.Errorf("write commit journal: %w", err)
+	if err := c.writeTxLog(&j); err != nil {
+		return 0, fmt.Errorf("write commit log: %w", err)
 	}
 
-	total, err := c.applyCommitJournal(&j, false)
+	total, seqAhead, err := c.applyCommitJournal(&j, false)
 	if err != nil {
 		return 0, err
 	}
 
 	c.mu.Lock()
-	err = c.persistLocked()
+	if seqAhead {
+		err = c.persistLocked()
+		c.seqDirty = err != nil
+	} else {
+		c.seqDirty = true
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return 0, err
 	}
-	_ = os.Remove(c.journalPath())
+	c.clearTxLog()
 	return total, nil
 }
 
@@ -1211,7 +1249,18 @@ func (c *Catalog) execUpdateRows(mt *managedTable, s *UpdateStmt, tx *TxState) (
 }
 
 func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) (*Result, error) {
-	return c.execDeleteTableDepth(mt, s, tx, 0)
+	res, err := c.execDeleteTableDepth(mt, s, tx, 0)
+	if err == nil && res.Affected > 0 && (tx == nil || !tx.IsActive()) {
+		// a deleted row may have held the highest number: write the numbers commits left unwritten
+		c.mu.Lock()
+		if c.seqDirty {
+			if err = c.persistLocked(); err == nil {
+				c.seqDirty = false
+			}
+		}
+		c.mu.Unlock()
+	}
+	return res, err
 }
 
 func (c *Catalog) execDeleteTableDepth(mt *managedTable, s *DeleteStmt, tx *TxState, depth int) (*Result, error) {

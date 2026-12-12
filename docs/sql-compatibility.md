@@ -40,6 +40,9 @@
 - **UPDATE**: `UPDATE <tbl> SET col = <literal|expr>, ... [WHERE ...]`
 - **DELETE**: `DELETE FROM <tbl> [WHERE ...]`
 - **Transactions**: `BEGIN`, `COMMIT`, `ROLLBACK` (both single-request batches and stateful session-bound transactions). One transaction writes at a time; other writers wait up to `Catalog.BusyTimeout` (default 10s) before getting "database is locked".
+  - A commit is one binary record (CRC32-checked) written over `tx_commit.log` and synced once, then applied to the tables, which sync their own files; the log is then emptied. After a crash the logged commit is applied again on open (applying it twice changes nothing); a torn record was never acknowledged and is dropped. A `tx_commit_journal.json` left by an older engine is still replayed.
+  - `catalog.json` is not rewritten by commits that only add or change rows: on open the next auto-increment number is found again from the rows and the index file. It is rewritten when a commit (or a DELETE outside a transaction) removes a row whose number would otherwise be given out again, and on close.
+  - Effect, a receiver-like transaction (500 inserts into a `stream` table plus two UPDATEs and an upsert): 31k → 40k rows/s.
 
 ## General SQL (SQLite semantics)
 

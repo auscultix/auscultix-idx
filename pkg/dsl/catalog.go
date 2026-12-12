@@ -84,6 +84,8 @@ type managedTable struct {
 type Catalog struct {
 	mu           sync.RWMutex
 	dir          string
+	txLog        *os.File // tx_commit.log (txlog.go)
+	seqDirty     bool     // a table's next number is newer than catalog.json (written at close)
 	lock         *fsutil.Lock
 	tables       map[string]*managedTable
 	formats      map[string]FormatSpec
@@ -194,8 +196,14 @@ func (c *Catalog) Close() error {
 	for name := range c.analyzers {
 		unregisterAnalyzer(c, name)
 	}
-	_, jerr := os.Stat(c.journalPath())
-	pending := jerr == nil // a commit still to be replayed: the indexes may not match the rows
+	pending := c.commitPending() // a commit still to be replayed: the indexes may not match the rows
+	if !pending && c.seqDirty {
+		_ = c.persistLocked()
+	}
+	if c.txLog != nil {
+		_ = c.txLog.Close()
+		c.txLog = nil
+	}
 	for _, mt := range c.tables {
 		if pending {
 			mt.abandonIndex() // keep the last index commit; the next open catches up from it
