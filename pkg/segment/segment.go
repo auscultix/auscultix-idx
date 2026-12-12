@@ -996,6 +996,42 @@ func computeDirChecksums(dir string) (map[string]uint32, error) {
 }
 
 // AllLiveDocs decompresses all blocks sequentially (used during Compaction).
+// DocsFrom returns the live documents with id >= from, reading only the blocks that hold them.
+func (r *Reader) DocsFrom(from uint64) ([]Document, error) {
+	if from > r.MaxDocID {
+		return nil, nil
+	}
+	if r.docsF == nil || from <= r.MinDocID {
+		all, err := r.AllLiveDocs()
+		if err != nil {
+			return nil, err
+		}
+		out := all[:0]
+		for _, d := range all {
+			if d.ID >= from {
+				out = append(out, d)
+			}
+		}
+		return out, nil
+	}
+	i := sort.Search(len(r.Docs), func(i int) bool { return r.Docs[i].DocID >= from })
+	ids := make([]uint64, 0, len(r.Docs)-i)
+	for ; i < len(r.Docs); i++ {
+		ids = append(ids, r.Docs[i].DocID)
+	}
+	m, err := r.GetDocsBatch(ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Document, 0, len(m))
+	for _, id := range ids {
+		if d, ok := m[id]; ok {
+			out = append(out, *d)
+		}
+	}
+	return out, nil
+}
+
 func (r *Reader) AllLiveDocs() ([]Document, error) {
 	if r.docsF == nil {
 		return r.allLiveDocsFromColumnar()

@@ -516,27 +516,30 @@ func (mt *managedTable) initIndexes() error {
 	for _, col := range mt.spec.Columns {
 		mt.colTypes[strings.ToLower(col.Name)] = strings.ToUpper(col.Type)
 	}
-	mt.fieldIdx = map[string]*colIndex{}
-	mt.uniqueIdx = map[string]map[string]uint64{}
-
-	for _, col := range mt.indexedColumns() {
-		mt.fieldIdx[col] = newColIndex()
-	}
-	for _, ck := range mt.constraintListLocked() {
-		mt.uniqueIdx[ck.id] = map[string]uint64{}
-	}
-	if mt.loadSnapshotLocked() {
-		if mt.spec.AutoIncCol != "" && mt.spec.NextSeq == 0 {
-			mt.spec.NextSeq = 1
-		}
-		return nil
-	}
-	mt.dropSnapshotLocked()
-
-	docs, err := mt.target.AllDocs()
+	from, resumed, err := mt.openIndexTreeLocked()
 	if err != nil {
 		return err
 	}
+	mt.fieldIdx = map[string]*colIndex{}
+	mt.uniqueIdx = map[string]*uniqueIndex{}
+	for _, col := range mt.indexedColumns() {
+		mt.fieldIdx[col] = newColIndex(mt.idxTree, col)
+	}
+	for _, ck := range mt.constraintListLocked() {
+		mt.uniqueIdx[ck.id] = newUniqueIndex(mt.idxTree, ck.id)
+	}
+
+	// a tree that is up to date to row `from` only needs the rows after it
+	var docs []segment.Document
+	if resumed {
+		docs, err = docsFrom(mt.target, from)
+	} else {
+		docs, err = mt.target.AllDocs()
+	}
+	if err != nil {
+		return err
+	}
+	lastIndexLoad = indexLoad{resumed: resumed, rows: len(docs)}
 	for _, d := range docs {
 		mt.indexDocLocked(d)
 		if mt.spec.AutoIncCol != "" {
@@ -550,8 +553,8 @@ func (mt *managedTable) initIndexes() error {
 	if mt.spec.AutoIncCol != "" && mt.spec.NextSeq == 0 {
 		mt.spec.NextSeq = 1
 	}
-	for _, ix := range mt.fieldIdx {
-		ix.fold()
+	if !resumed || len(docs) > 0 {
+		return mt.commitIndexLocked()
 	}
 	return nil
 }
@@ -593,7 +596,6 @@ func compositeKeyValue(cols []string, doc segment.Document) (string, bool) {
 }
 
 func (mt *managedTable) indexDocLocked(d segment.Document) {
-	mt.dropSnapshotLocked()
 	for col, ix := range mt.fieldIdx {
 		if v, ok := docField(d, col); ok {
 			ix.put(d.ID, v)
@@ -601,28 +603,28 @@ func (mt *managedTable) indexDocLocked(d segment.Document) {
 	}
 	for _, ck := range mt.constraintListLocked() {
 		if kv, ok := compositeKeyValue(ck.cols, d); ok {
-			if mt.uniqueIdx[ck.id] == nil {
-				mt.uniqueIdx[ck.id] = map[string]uint64{}
+			if u := mt.uniqueIdx[ck.id]; u != nil {
+				u.set(kv, d.ID)
 			}
-			mt.uniqueIdx[ck.id][kv] = d.ID
 		}
 	}
+	mt.maybeCommitIndexLocked()
 }
 
 func (mt *managedTable) unindexDocLocked(d segment.Document) {
-	mt.dropSnapshotLocked()
-	for _, ix := range mt.fieldIdx {
-		ix.remove(d.ID)
+	for col, ix := range mt.fieldIdx {
+		if v, ok := docField(d, col); ok {
+			ix.remove(d.ID, v)
+		}
 	}
 	for _, ck := range mt.constraintListLocked() {
 		if kv, ok := compositeKeyValue(ck.cols, d); ok {
-			if m := mt.uniqueIdx[ck.id]; m != nil {
-				if cur, exists := m[kv]; exists && cur == d.ID {
-					delete(m, kv)
-				}
+			if u := mt.uniqueIdx[ck.id]; u != nil {
+				u.del(kv, d.ID)
 			}
 		}
 	}
+	mt.maybeCommitIndexLocked()
 }
 
 func (mt *managedTable) findConflictLocked(doc segment.Document, conflictCols []string) (uint64, string, bool) {
@@ -638,8 +640,10 @@ func (mt *managedTable) findConflictWithStageLocked(doc segment.Document, confli
 		if !ok {
 			continue
 		}
-		if existingID, exists := mt.uniqueIdx[ck.id][kv]; exists && existingID != ignoreID {
-			if stage == nil || !stage.deletes[existingID] {
+		if u := mt.uniqueIdx[ck.id]; u != nil {
+			existingID, fromTree, exists := u.get(kv)
+			if exists && existingID != ignoreID && (stage == nil || !stage.deletes[existingID]) &&
+				(!fromTree || mt.confirmUnique(existingID, ck.cols, kv)) {
 				return existingID, ck.id, true
 			}
 		}

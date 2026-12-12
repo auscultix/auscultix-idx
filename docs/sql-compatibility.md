@@ -18,7 +18,7 @@
 
     Without `type` a table keeps the original behaviour (hybrid layout, every field in the full-text index).
   - Columns not in the full-text index are still searched correctly (`=`, `CONTAINS`, `MATCH`, `LIKE`) by scanning.
-- `CREATE INDEX [IF NOT EXISTS] <idx> ON <tbl> (<col>)`: a sorted index used for `=`, `IN`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `AND`/`OR` and join columns. The primary key, single-column UNIQUE keys, the auto-increment column and a timeseries time column are indexed automatically. Indexes are saved on clean close and reloaded on open.
+- `CREATE INDEX [IF NOT EXISTS] <idx> ON <tbl> (<col>)`: a sorted index used for `=`, `IN`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `AND`/`OR` and join columns. The primary key, single-column UNIQUE keys, the auto-increment column and a timeseries time column are indexed automatically. Indexes live in a B+tree file per table (see *Secondary index file* below).
 - `ALTER TABLE <tbl> ADD [COLUMN] <col> <TYPE>`
 - `DROP TABLE [IF EXISTS] <tbl>`
 - `SHOW TABLES`, `DESCRIBE <tbl>`
@@ -97,3 +97,13 @@ DROP ANALYZER kv
 - Cost (200,000 rows of 200 bytes): with `trigram` on log-like text, `CONTAINS` 380 ms → 11 ms, writes 91k → 21k rows/s, disk 13 → 80 MB. With `bytes3` on random binary data (the worst case), 250 ms → 6 ms, 69k → 3.7k rows/s, 41 → 283 MB.
 
 Index files: segments keep the term dictionary in blocks of 128 sorted terms with shared prefixes removed (`termdict.dat`, zstd per block); only each block's first term stays in memory (`termidx.zst`), and a lookup reads one block. Posting lists of up to 4 rows are stored inside the dictionary; longer ones go in `postings.dat`. Segments written with the older whole-dictionary format (`terms.zst`) are still read.
+
+### Secondary index file (B+tree)
+
+Column indexes and UNIQUE/PRIMARY KEY lookups of a table are kept in `index.bt`, a B+tree in 4 KB pages.
+
+- Crash-safe: changes are copy-on-write. A commit writes the changed pages to free pages, syncs, then writes one of two alternating meta pages and syncs again, so a crash at any point leaves the previous commit whole. Every page has a CRC32 checksum; a damaged or unreadable file is rebuilt from the rows.
+- Recent changes stay in memory and are committed when they grow past a quarter of the index (at least 4096) and when the table closes. Before each commit the table is synced and its next row id is recorded; on open only rows from that id on are indexed again.
+- After a crash the file may still list rows deleted after its last commit. Lookups always re-check rows against the query, and a unique-key entry read from the file is confirmed against the row, so this never changes results.
+- Pages store the start their keys share once (index keys all begin with the column name). A key and its value are at most 1000 bytes; text values are indexed by their first 200 bytes (lookups stay a superset and rows are re-checked).
+- Measured (300,000 rows, four indexed columns plus a UNIQUE key, compared with the earlier in-memory indexes): open after a clean close 245 → 25 ms; indexes after a crash 4.1 s rebuild → about 15 ms catch-up (3,500 rows); memory after open 80 → 14 MB; writes 47k → 36–40k rows/s; file 82 MB (about a third of it free pages kept for reuse). The earlier `index.snap` file is removed on open.

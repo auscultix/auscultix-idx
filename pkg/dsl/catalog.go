@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"auscultix-idx/pkg/appendlog"
+	"auscultix-idx/pkg/btree"
 	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/segment"
 	"auscultix-idx/pkg/store"
@@ -55,9 +56,9 @@ type managedTable struct {
 	idxMu     sync.RWMutex
 	colTypes  map[string]string
 	fieldIdx  map[string]*colIndex
-	uniqueIdx map[string]map[string]uint64
+	uniqueIdx map[string]*uniqueIndex
+	idxTree   *btree.Tree
 	dir       string // table folder, for the index snapshot
-	snapGone  bool
 	notifyMu  sync.Mutex
 	notify    chan struct{} // closed when rows are written (see changed)
 }
@@ -177,9 +178,8 @@ func (c *Catalog) Close() error {
 	_, jerr := os.Stat(c.journalPath())
 	pending := jerr == nil // a commit still to be replayed: the indexes may not match the rows
 	for _, mt := range c.tables {
-		if pending && mt.dir != "" {
-			_ = os.Remove(filepath.Join(mt.dir, snapName))
-			mt.dir = ""
+		if pending {
+			mt.abandonIndex() // keep the last index commit; the next open catches up from it
 		}
 		if mt.close != nil {
 			_ = mt.close()
@@ -217,7 +217,7 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 			target: MutableTarget{S: st},
 			dir:    tblDir,
 		}
-		mt.close = func() error { _ = mt.saveSnapshot(); return st.Close() }
+		mt.close = func() error { _ = mt.closeIndex(); return st.Close() }
 		if err := mt.initIndexes(); err != nil {
 			_ = st.Close()
 			return nil, err
@@ -238,7 +238,7 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 			target: AppendTarget{L: lg},
 			dir:    tblDir,
 		}
-		mt.close = func() error { _ = mt.saveSnapshot(); return lg.Close() }
+		mt.close = func() error { _ = mt.closeIndex(); return lg.Close() }
 		if err := mt.initIndexes(); err != nil {
 			_ = lg.Close()
 			return nil, err

@@ -59,8 +59,7 @@ func (mt *managedTable) planIDs(ex Expr) (map[uint64]struct{}, bool) {
 		out := map[uint64]struct{}{}
 		switch e.Op {
 		case "=":
-			ix.lookupEq(e.Val, out)
-			return out, true
+			return out, ix.lookupEq(e.Val, out)
 		case "<", "<=":
 			return out, ix.lookupRange(bound{}, bound{true, e.Val, e.Op == "<="}, out)
 		case ">", ">=":
@@ -73,7 +72,9 @@ func (mt *managedTable) planIDs(ex Expr) (map[uint64]struct{}, bool) {
 		}
 		out := map[uint64]struct{}{}
 		for _, v := range e.Vals {
-			ix.lookupEq(v, out)
+			if !ix.lookupEq(v, out) {
+				return nil, false
+			}
 		}
 		return out, true
 	case *BetweenExpr:
