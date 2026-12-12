@@ -200,11 +200,15 @@ func (s *segment) scan(check bool) error {
 	if err != nil {
 		return err
 	}
-	size := st.Size()
 	s.frames, s.end = s.frames[:0], 0
+	return s.more(f, st.Size(), check)
+}
+
+// more reads the frames after s.end (the file grew).
+func (s *segment) more(f *os.File, size int64, check bool) error {
 	var hb [frameHeader]byte
 	var body []byte
-	for off := int64(0); off+frameHeader <= size; {
+	for off := s.end; off+frameHeader <= size; {
 		if _, err := f.ReadAt(hb[:], off); err != nil {
 			return err
 		}

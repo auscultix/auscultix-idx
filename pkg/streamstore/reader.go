@@ -20,9 +20,20 @@ type Reader struct {
 	dec   *zstd.Decoder
 	cache map[string]*part // decoded parts (files never change, so the name is the key)
 	order []string
+	segs  map[string]*segment // frames known per raw file (files only grow at the end)
+	fr    map[frameKey][]byte // decoded frames
+	frOrd []frameKey
 }
 
-const cacheParts = 8
+type frameKey struct {
+	path string
+	off  int64
+}
+
+const (
+	cacheParts  = 8
+	cacheFrames = 16
+)
 
 // NewReader opens a folder for reading. The folder need not exist yet.
 func NewReader(dir string) (*Reader, error) {
@@ -30,7 +41,7 @@ func NewReader(dir string) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{dir: dir, dec: dec, cache: map[string]*part{}}, nil
+	return &Reader{dir: dir, dec: dec, cache: map[string]*part{}, segs: map[string]*segment{}, fr: map[frameKey][]byte{}}, nil
 }
 
 // Close lets go of the decoder.
@@ -130,17 +141,80 @@ func (r *Reader) segments() ([]*segment, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := segs[:0]
-	for _, s := range segs {
-		if err := s.scan(false); err != nil {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*segment
+	seen := map[string]bool{}
+	for i, s := range segs {
+		seen[s.path] = true
+		c := r.segs[s.path]
+		var err error
+		switch {
+		case c == nil:
+			if err = s.scan(false); err == nil {
+				c, r.segs[s.path] = s, s
+			}
+		case i == len(segs)-1: // only the newest file grows
+			var f *os.File
+			if f, err = openFile(s.path); err == nil {
+				var st os.FileInfo
+				if st, err = f.Stat(); err == nil {
+					if st.Size() < c.end { // cut back after a crash: read it again
+						c.frames, c.end = nil, 0
+					}
+					err = c.more(f, st.Size(), false)
+				}
+				f.Close()
+			}
+		}
+		if err != nil {
+			delete(r.segs, s.path)
 			if os.IsNotExist(err) {
 				continue // deleted while we looked
 			}
 			return nil, err
 		}
-		out = append(out, s)
+		out = append(out, &segment{path: c.path, first: c.first, frames: c.frames[:len(c.frames):len(c.frames)], end: c.end})
+	}
+	for p := range r.segs {
+		if !seen[p] {
+			delete(r.segs, p)
+		}
 	}
 	return out, nil
+}
+
+// frame gives a decoded frame, from the cache when it was read lately. The result must not be changed.
+func (r *Reader) frame(f **os.File, path string, at frameAt) ([]byte, error) {
+	k := frameKey{path, at.off}
+	r.mu.Lock()
+	b, ok := r.fr[k]
+	r.mu.Unlock()
+	if ok {
+		return b, nil
+	}
+	if *f == nil {
+		var err error
+		if *f, err = openFile(path); err != nil {
+			return nil, err
+		}
+	}
+	zb := make([]byte, at.ZLen)
+	if _, err := (*f).ReadAt(zb, at.off+frameHeader); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, err := r.dec.DecodeAll(zb, nil)
+	if err != nil {
+		return nil, errCorrupt
+	}
+	if len(r.frOrd) >= cacheFrames {
+		delete(r.fr, r.frOrd[0])
+		r.frOrd = r.frOrd[1:]
+	}
+	r.fr[k], r.frOrd = b, append(r.frOrd, k)
+	return b, nil
 }
 
 // Last is the number of the newest raw record readers can see (0 = none), and the raw bytes kept.
@@ -189,33 +263,18 @@ func (r *Reader) Raw(from, to int64, desc bool, fn func(Raw) bool) error {
 			open.Close()
 		}
 	}()
-	var zb, body []byte
 	for _, p := range picks {
-		if openPath != p.s.path {
-			if open != nil {
-				open.Close()
-			}
-			if open, err = openFile(p.s.path); err != nil {
-				if os.IsNotExist(err) {
-					open = nil
-					continue
-				}
-				return err
-			}
-			openPath = p.s.path
+		if openPath != p.s.path && open != nil {
+			open.Close()
+			open = nil
 		}
-		if cap(zb) < p.f.ZLen {
-			zb = make([]byte, p.f.ZLen)
-		}
-		zb = zb[:p.f.ZLen]
-		if _, err := open.ReadAt(zb, p.f.off+frameHeader); err != nil {
-			return err
-		}
-		r.mu.Lock()
-		body, err = r.dec.DecodeAll(zb, body[:0])
-		r.mu.Unlock()
+		openPath = p.s.path
+		body, err := r.frame(&open, p.s.path, p.f)
 		if err != nil {
-			return errCorrupt
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
 		}
 		var recs []Raw
 		stop := false
