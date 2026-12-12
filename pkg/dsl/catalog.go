@@ -66,6 +66,7 @@ func (mt *managedTable) pseudo(col string) string {
 }
 
 type managedTable struct {
+	readOnly  bool // the catalog was opened read-only: the index file is read, never written
 	spec      TableSpec
 	target    Target
 	close     func() error
@@ -85,6 +86,7 @@ type Catalog struct {
 	mu           sync.RWMutex
 	dir          string
 	txLog        *os.File // tx_commit.log (txlog.go)
+	readOnly     bool     // OpenCatalogReadOnly
 	seqDirty     bool     // a table's next number is newer than catalog.json (written at close)
 	lock         *fsutil.Lock
 	tables       map[string]*managedTable
@@ -100,19 +102,36 @@ type Catalog struct {
 	BusyTimeout time.Duration
 }
 
-func OpenCatalog(dir string) (*Catalog, error) {
+func OpenCatalog(dir string) (*Catalog, error) { return openCatalog(dir, false) }
+
+// OpenCatalogReadOnly opens a catalog for reading only, without the lock and without changing
+// any file, so several processes can read it at once. Meant for data that is replaced whole
+// (built in another folder, then switched to), never written while it is read. Statements
+// other than reads are refused. A catalog with a commit still to replay is refused: open it
+// once for writing first.
+func OpenCatalogReadOnly(dir string) (*Catalog, error) { return openCatalog(dir, true) }
+
+func openCatalog(dir string, readOnly bool) (*Catalog, error) {
 	tablesRoot := filepath.Join(dir, "tables")
-	if err := os.MkdirAll(tablesRoot, 0755); err != nil {
-		return nil, err
+	var lock *fsutil.Lock
+	if readOnly {
+		if _, err := os.Stat(filepath.Join(dir, "catalog.json")); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := os.MkdirAll(tablesRoot, 0755); err != nil {
+			return nil, err
+		}
+		var err error
+		if lock, err = fsutil.AcquireLock(filepath.Join(dir, "CATALOG.LOCK")); err != nil {
+			return nil, err
+		}
+		fsutil.CleanupTempEntries(dir)
 	}
-	lock, err := fsutil.AcquireLock(filepath.Join(dir, "CATALOG.LOCK"))
-	if err != nil {
-		return nil, err
-	}
-	fsutil.CleanupTempEntries(dir)
 
 	c := &Catalog{
 		dir:       dir,
+		readOnly:  readOnly,
 		lock:      lock,
 		tables:    map[string]*managedTable{},
 		formats:   map[string]FormatSpec{},
@@ -127,8 +146,13 @@ func OpenCatalog(dir string) (*Catalog, error) {
 	if raw, err := os.ReadFile(catPath); err == nil {
 		var cf catalogFile
 		if err := json.Unmarshal(raw, &cf); err != nil {
-			_ = lock.Release()
+			if lock != nil {
+				_ = lock.Release()
+			}
 			return nil, fmt.Errorf("corrupt catalog.json: %w", err)
+		}
+		if readOnly && c.commitPending() {
+			return nil, fmt.Errorf("%s has a commit still to apply: open it once for writing", dir)
 		}
 		for name, spec := range cf.Tables {
 			mt, err := c.openTableDir(spec)
@@ -154,8 +178,13 @@ func OpenCatalog(dir string) (*Catalog, error) {
 		}
 		pipeSpecs, matcherSpecs = cf.Pipelines, cf.Matchers
 	} else if !os.IsNotExist(err) {
-		_ = lock.Release()
+		if lock != nil {
+			_ = lock.Release()
+		}
 		return nil, err
+	}
+	if readOnly {
+		return c, nil // no pipelines, matchers or monitor: they write
 	}
 	if err := c.recoverCommitJournal(); err != nil {
 		_ = c.Close()
@@ -196,8 +225,8 @@ func (c *Catalog) Close() error {
 	for name := range c.analyzers {
 		unregisterAnalyzer(c, name)
 	}
-	pending := c.commitPending() // a commit still to be replayed: the indexes may not match the rows
-	if !pending && c.seqDirty {
+	pending := !c.readOnly && c.commitPending() // a commit still to be replayed: the indexes may not match the rows
+	if !pending && c.seqDirty && !c.readOnly {
 		_ = c.persistLocked()
 	}
 	if c.txLog != nil {
@@ -235,14 +264,16 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 			SyncPolicy: fsutil.SyncPolicy(spec.Sync),
 			FullText:   spec.FullText,
 			Analyzers:  spec.Analyzers,
+			ReadOnly:   c.readOnly,
 		})
 		if err != nil {
 			return nil, err
 		}
 		mt := &managedTable{
-			spec:   spec,
-			target: MutableTarget{S: st},
-			dir:    tblDir,
+			spec:     spec,
+			target:   MutableTarget{S: st},
+			dir:      tblDir,
+			readOnly: c.readOnly,
 		}
 		mt.close = func() error { _ = mt.closeIndex(); return st.Close() }
 		if err := mt.initIndexes(); err != nil {
@@ -251,6 +282,9 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 		}
 		return mt, nil
 	case "append_only":
+		if c.readOnly {
+			return nil, fmt.Errorf("read-only open: append-only table %s is not supported", spec.Name)
+		}
 		lg, err := appendlog.Open(tblDir, appendlog.Options{
 			Layout:     layout,
 			SyncPolicy: fsutil.SyncPolicy(spec.Sync),
@@ -355,6 +389,13 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 		localTx = true
 	}
 	stmts, err := parseStatementsParams(sql, params)
+	if err == nil && c.readOnly {
+		for _, st := range stmts {
+			if !stmtReadOnly(st) {
+				return nil, fmt.Errorf("catalog opened read-only: only reads are allowed")
+			}
+		}
+	}
 	if err != nil {
 		if !localTx && tx.IsActive() {
 			tx.setAborted(true)

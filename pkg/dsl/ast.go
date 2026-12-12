@@ -526,19 +526,21 @@ func IsReadOnlySQL(sql string) (bool, error) {
 		return false, err
 	}
 	for _, st := range stmts {
-		switch s := st.(type) {
-		case *SelectStmt, *GenSelectStmt, *PragmaStmt, *ShowTablesStmt, *DescribeTableStmt:
-			continue
-		case *SimpleStmt:
-			if s.Command == "STATS" || s.Command == "VERIFY" {
-				continue
-			}
-			return false, nil
-		default:
+		if !stmtReadOnly(st) {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func stmtReadOnly(st any) bool {
+	switch s := st.(type) {
+	case *SelectStmt, *GenSelectStmt, *PragmaStmt, *ShowTablesStmt, *DescribeTableStmt:
+		return true
+	case *SimpleStmt:
+		return s.Command == "STATS" || s.Command == "VERIFY"
+	}
+	return false
 }
 
 func (p *parser) parseOne() (any, error) {

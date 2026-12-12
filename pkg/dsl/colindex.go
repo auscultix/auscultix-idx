@@ -396,8 +396,8 @@ func (mt *managedTable) maybeCommitIndexLocked() {
 
 // commitIndexLocked syncs the table, then writes the delta and the stamp in one commit.
 func (mt *managedTable) commitIndexLocked() error {
-	if mt.idxTree == nil {
-		return nil
+	if mt.idxTree == nil || mt.idxTree.ReadOnly() {
+		return nil // read-only: changes since the file's last commit stay in memory
 	}
 	if err := mt.target.Sync(); err != nil {
 		return err
@@ -473,9 +473,16 @@ func (mt *managedTable) openIndexTreeLocked() (resumeFrom uint64, ok bool, err e
 	path := ""
 	if mt.dir != "" {
 		path = filepath.Join(mt.dir, indexFile)
-		_ = os.Remove(filepath.Join(mt.dir, "index.snap")) // the earlier snapshot format
+		if !mt.readOnly {
+			_ = os.Remove(filepath.Join(mt.dir, "index.snap")) // the earlier snapshot format
+		}
 	}
-	t, err := btree.Open(path)
+	var t *btree.Tree
+	if mt.readOnly {
+		t, err = btree.OpenReadOnly(path)
+	} else {
+		t, err = btree.Open(path)
+	}
 	if err == nil {
 		schema, found, gerr := t.Get([]byte("m:schema"))
 		stamp, found2, gerr2 := t.Get([]byte("m:stamp"))
@@ -490,6 +497,9 @@ func (mt *managedTable) openIndexTreeLocked() (resumeFrom uint64, ok bool, err e
 			return binary.BigEndian.Uint64(stamp), true, nil
 		}
 		_ = t.Close()
+	}
+	if mt.readOnly { // no usable index file: build the indexes in memory
+		path = ""
 	}
 	if path != "" {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

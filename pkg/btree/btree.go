@@ -95,6 +95,8 @@ type Tree struct {
 
 	mu    sync.Mutex // guards cache
 	cache map[uint64]*node
+
+	readOnly bool
 }
 
 // Open opens or creates a tree file; path "" makes a tree that lives in memory.
@@ -127,6 +129,24 @@ func Open(path string) (*Tree, error) {
 	}
 	return t, nil
 }
+
+// OpenReadOnly opens an existing tree file for reading. Changes stay in memory: Commit fails.
+func OpenReadOnly(path string) (*Tree, error) {
+	t := &Tree{dirty: map[uint64]*node{}, cache: map[uint64]*node{}, nextVirt: virtBase, readOnly: true}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	t.f = f
+	if err := t.load(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return t, nil
+}
+
+// ReadOnly: opened with OpenReadOnly.
+func (t *Tree) ReadOnly() bool { return t.readOnly }
 
 func (t *Tree) create() error {
 	leaf := &node{leaf: true, id: 2}
@@ -765,6 +785,9 @@ func (t *Tree) Dirty() bool { return len(t.dirty) > 0 || t.root != t.m.root }
 
 // Commit makes the changes durable as one step.
 func (t *Tree) Commit() error {
+	if t.readOnly {
+		return errors.New("btree: opened read-only")
+	}
 	if !t.Dirty() {
 		return nil
 	}

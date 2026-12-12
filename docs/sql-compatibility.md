@@ -35,6 +35,7 @@
   - `GROUP BY`, `HAVING`, `ORDER BY ... [ASC|DESC] [COLLATE NOCASE|BINARY]`, `LIMIT`, `OFFSET` (no default row cap when `LIMIT` is omitted)
 - **INSERT**:
   - Multi-row `VALUES (...), (...)`
+  - Without a column list (`INSERT INTO t VALUES (...)`) the values go to the declared columns in order, as in SQLite
   - `INSERT OR IGNORE`, `INSERT OR REPLACE`
   - `ON CONFLICT (...) DO NOTHING` and `ON CONFLICT (...) DO UPDATE SET col = <val|excluded.col> [WHERE ...]`
 - **UPDATE**: `UPDATE <tbl> SET col = <literal|expr>, ... [WHERE ...]`
@@ -43,6 +44,8 @@
   - A commit is one binary record (CRC32-checked) written over `tx_commit.log` and synced once, then applied to the tables, which sync their own files; the log is then emptied. After a crash the logged commit is applied again on open (applying it twice changes nothing); a torn record was never acknowledged and is dropped. A `tx_commit_journal.json` left by an older engine is still replayed.
   - `catalog.json` is not rewritten by commits that only add or change rows: on open the next auto-increment number is found again from the rows and the index file. It is rewritten when a commit (or a DELETE outside a transaction) removes a row whose number would otherwise be given out again, and on close.
   - Effect, a receiver-like transaction (500 inserts into a `stream` table plus two UPDATEs and an upsert): 31k → 40k rows/s.
+- **Read-only open**: `dsl.OpenCatalogReadOnly(dir)` takes no lock and changes no file (no WAL file, no clean-up, index files read and never committed; an index file that is missing or out of date is built in memory), so several processes can read one folder at once. For data that is replaced whole and never written while read. Only reads are allowed; mutable tables only; a catalog with a commit still to apply is refused.
+- **database/sql driver** (`import _ "auscultix-idx/pkg/sqldriver"`, `sql.Open("idx", dir)`): opens the catalog read-only, one opened catalog per `*sql.DB`. `?` parameters; values come back as from SQLite's driver (INTEGER int64, REAL float64, TEXT string, BLOB []byte, NULL nil).
 
 ## General SQL (SQLite semantics)
 

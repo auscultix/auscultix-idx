@@ -45,6 +45,10 @@ type Options struct {
 	AutoCompactDeadRatio float64
 	FullText             string                    // which fields to put in the full-text index (tokenizer.Select)
 	Analyzers            map[string]tokenizer.Spec // per-column tokenizing rules (column -> analyzer)
+	// ReadOnly opens without the lock and changes no file: no WAL file, no clean-up, no repair.
+	// For data that is only replaced whole, read by several processes at once. Writes are refused
+	// by the caller (dsl.OpenCatalogReadOnly).
+	ReadOnly bool
 }
 
 type BatchItem struct {
@@ -107,16 +111,22 @@ func Open(dir string, opts Options) (*Store, error) {
 		opts.FlushThresholdDocs = defaultFlushDocs
 	}
 	segRoot := filepath.Join(dir, "segments")
-	if err := os.MkdirAll(segRoot, 0755); err != nil {
-		return nil, err
+	var lock *fsutil.Lock
+	if opts.ReadOnly {
+		if _, err := os.Stat(segRoot); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := os.MkdirAll(segRoot, 0755); err != nil {
+			return nil, err
+		}
+		var err error
+		if lock, err = fsutil.AcquireLock(filepath.Join(dir, "LOCK")); err != nil {
+			return nil, err
+		}
+		fsutil.CleanupTempEntries(dir)
+		fsutil.CleanupTempEntries(segRoot)
 	}
-	lock, err := fsutil.AcquireLock(filepath.Join(dir, "LOCK"))
-	if err != nil {
-		return nil, err
-	}
-
-	fsutil.CleanupTempEntries(dir)
-	fsutil.CleanupTempEntries(segRoot)
 
 	s := &Store{
 		text:     textCfg,
@@ -176,7 +186,7 @@ func Open(dir string, opts Options) (*Store, error) {
 			}
 		}
 		// Garbage-collect orphan segments left behind by interrupted flush/compaction
-		if entries, err := os.ReadDir(segRoot); err == nil {
+		if entries, err := os.ReadDir(segRoot); err == nil && !opts.ReadOnly {
 			for _, e := range entries {
 				if e.IsDir() && strings.HasPrefix(e.Name(), "seg-") && !active[e.Name()] {
 					_ = os.RemoveAll(filepath.Join(segRoot, e.Name()))
@@ -214,7 +224,7 @@ func Open(dir string, opts Options) (*Store, error) {
 				}
 			}
 		}
-		if len(s.segments) > 0 {
+		if len(s.segments) > 0 && !opts.ReadOnly {
 			if err := s.writeManifestLocked(); err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -237,7 +247,9 @@ func Open(dir string, opts Options) (*Store, error) {
 			var seq int
 			if _, err := fmt.Sscanf(e.Name(), "wal-%d.log", &seq); err == nil {
 				if seq < s.walSeq {
-					_ = os.Remove(filepath.Join(dir, e.Name()))
+					if !opts.ReadOnly {
+						_ = os.Remove(filepath.Join(dir, e.Name()))
+					}
 					continue
 				}
 				walFiles = append(walFiles, e.Name())
@@ -252,6 +264,9 @@ func Open(dir string, opts Options) (*Store, error) {
 		}
 	}
 
+	if opts.ReadOnly {
+		return s, nil
+	}
 	walPath := filepath.Join(dir, fmt.Sprintf("wal-%06d.log", s.walSeq))
 	wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
@@ -1191,7 +1206,7 @@ func (s *Store) replayWAL(walPath string) error {
 		}
 	}
 	_ = f.Close()
-	if needTruncate {
+	if needTruncate && !s.opts.ReadOnly {
 		if err := os.Truncate(walPath, lastGoodOffset); err != nil {
 			return err
 		}
