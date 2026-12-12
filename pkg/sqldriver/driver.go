@@ -8,6 +8,11 @@
 // whole, never written while read. Statements other than reads fail. All connections of one
 // *sql.DB share one opened catalog; closing the *sql.DB closes it.
 //
+// "path/to/catalog?mode=rw" opens it for writing instead (dsl.OpenCatalog: created if missing,
+// locked against other writers) for a program that builds the data. Each connection has its own
+// transaction (Begin, or BEGIN / COMMIT statements); limit the pool to one connection
+// (SetMaxOpenConns(1)) so statements outside a transaction see each other's writes in order.
+//
 // Values come back as SQLite's driver gives them: INTEGER int64, REAL float64, TEXT string,
 // BLOB []byte, NULL nil.
 package sqldriver
@@ -39,22 +44,44 @@ func (Driver) Open(dsn string) (driver.Conn, error) {
 }
 
 func (Driver) OpenConnector(dsn string) (driver.Connector, error) {
-	return &connector{dir: dsn}, nil
+	dir, rw := dsn, false
+	if i := strings.LastIndexByte(dsn, '?'); i >= 0 {
+		switch dsn[i+1:] {
+		case "mode=rw":
+			dir, rw = dsn[:i], true
+		case "mode=ro":
+			dir = dsn[:i]
+		default:
+			return nil, fmt.Errorf("idx: unknown option %q (mode=ro or mode=rw)", dsn[i+1:])
+		}
+	}
+	return &connector{dir: dir, rw: rw}, nil
 }
 
 type connector struct {
 	dir  string
+	rw   bool
 	once sync.Once
 	cat  *dsl.Catalog
 	err  error
 }
 
 func (c *connector) Connect(context.Context) (driver.Conn, error) {
-	c.once.Do(func() { c.cat, c.err = dsl.OpenCatalogReadOnly(c.dir) })
+	c.once.Do(func() {
+		if c.rw {
+			c.cat, c.err = dsl.OpenCatalog(c.dir)
+		} else {
+			c.cat, c.err = dsl.OpenCatalogReadOnly(c.dir)
+		}
+	})
 	if c.err != nil {
 		return nil, c.err
 	}
-	return &conn{cat: c.cat}, nil
+	cn := &conn{cat: c.cat}
+	if c.rw {
+		cn.tx = c.cat.NewTxState()
+	}
+	return cn, nil
 }
 
 func (c *connector) Driver() driver.Driver { return Driver{} }
@@ -67,11 +94,41 @@ func (c *connector) Close() error {
 	return nil
 }
 
-type conn struct{ cat *dsl.Catalog }
+type conn struct {
+	cat *dsl.Catalog
+	tx  *dsl.TxState // nil: read-only
+}
 
 func (c *conn) Prepare(query string) (driver.Stmt, error) { return &stmt{c: c, q: query}, nil }
-func (c *conn) Close() error                              { return nil }
-func (c *conn) Begin() (driver.Tx, error)                 { return nil, errors.New("idx: read-only") }
+
+func (c *conn) Close() error {
+	if c.tx != nil {
+		_ = c.cat.RollbackTx(c.tx) // an unfinished transaction is not kept (none open: nothing to do)
+	}
+	return nil
+}
+
+func (c *conn) Begin() (driver.Tx, error) {
+	if c.tx == nil {
+		return nil, errors.New("idx: read-only")
+	}
+	if _, err := c.run(context.Background(), "BEGIN", nil); err != nil {
+		return nil, err
+	}
+	return txn{c}, nil
+}
+
+type txn struct{ c *conn }
+
+func (t txn) Commit() error {
+	_, err := t.c.run(context.Background(), "COMMIT", nil)
+	return err
+}
+
+func (t txn) Rollback() error {
+	_, err := t.c.run(context.Background(), "ROLLBACK", nil)
+	return err
+}
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	res, err := c.run(ctx, query, args)
@@ -101,7 +158,13 @@ func (c *conn) run(ctx context.Context, query string, args []driver.NamedValue) 
 			params[i] = a.Value
 		}
 	}
-	results, err := c.cat.ExecAllCtxParams(ctx, query, params)
+	var results []*dsl.Result
+	var err error
+	if c.tx != nil {
+		results, err = c.cat.ExecAllCtxParamsTx(ctx, query, params, c.tx)
+	} else {
+		results, err = c.cat.ExecAllCtxParams(ctx, query, params)
+	}
 	if err != nil {
 		return nil, err
 	}

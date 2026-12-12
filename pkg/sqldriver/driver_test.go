@@ -2,6 +2,7 @@ package sqldriver
 
 import (
 	"database/sql"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"testing"
@@ -103,5 +104,89 @@ func TestReadOnlyDriver(t *testing.T) {
 		if after[p] != v {
 			t.Fatalf("file changed: %s", p)
 		}
+	}
+}
+
+// A program builds a catalog through the writable mode, with the statements a builder uses,
+// and it reads back through the read-only mode.
+func TestWritableDriver(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cat")
+	w, err := sql.Open("idx", dir+"?mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetMaxOpenConns(1)
+	if _, err := w.Exec(`
+CREATE TABLE IF NOT EXISTS v (id TEXT PRIMARY KEY, sev TEXT NOT NULL DEFAULT 'LOW', score REAL NOT NULL DEFAULT 0, src TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS ap (id INTEGER PRIMARY KEY AUTOINCREMENT, vuln_id TEXT NOT NULL, name TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_ap ON ap(name);`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, _ := tx.Prepare(`INSERT OR IGNORE INTO v (id, sev, score, src) VALUES (?, ?, ?, ?)`)
+	ap, _ := tx.Prepare(`INSERT INTO ap (vuln_id, name) VALUES (?, ?)`)
+	for _, r := range [][]any{{"C1", "HIGH", 7.5, "osv"}, {"C1", "LOW", 1.0, "osv"}, {"C2", "LOW", 0.0, "osv"}} {
+		if _, err := ins.Exec(r...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := ap.Exec("C1", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	up := `INSERT INTO v (id, sev, score, src) VALUES (?, ?, ?, 'nvd')
+		ON CONFLICT(id) DO UPDATE SET sev = CASE WHEN excluded.score > 0 THEN excluded.sev ELSE v.sev END,
+		score = CASE WHEN excluded.score > 0 THEN excluded.score ELSE v.score END`
+	if _, err := w.Exec(up, "C2", "CRITICAL", 9.8); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(up, "C1", "MEDIUM", 0.0); err != nil {
+		t.Fatal(err)
+	}
+	tx, _ = w.Begin()
+	if _, err := tx.Exec(`INSERT INTO ap (vuln_id, name) VALUES ('C9', 'gone')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`INSERT OR REPLACE INTO v (id, sev, score, src) VALUES ('C3', 'LOW', 2, 'kev')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := sql.Open("idx", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	rows, err := r.Query(`SELECT id, sev, score FROM v ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for rows.Next() {
+		var id, sev string
+		var sc float64
+		if err := rows.Scan(&id, &sev, &sc); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%s %s %g", id, sev, sc))
+	}
+	rows.Close()
+	want := []string{"C1 HIGH 7.5", "C2 CRITICAL 9.8", "C3 LOW 2"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	var n int
+	if err := r.QueryRow(`SELECT count(*) FROM ap`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("ap rows %d %v (rolled back row kept?)", n, err)
 	}
 }
