@@ -345,3 +345,16 @@ func TestStreamTable(t *testing.T) {
 		t.Fatal("DELETE accepted on a log table")
 	}
 }
+
+func TestInsertWithoutColumns(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE v (id TEXT PRIMARY KEY, s TEXT NOT NULL DEFAULT '', c REAL)`)
+	mustExec(t, cat, `CREATE TABLE seen (r INTEGER NOT NULL, b TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (r, b)) WITHOUT ROWID`)
+	mustExec(t, cat, `INSERT INTO v VALUES ('a','x',1.5),('b','y',2)`)
+	mustExec(t, cat, `INSERT INTO seen VALUES (1,'b',3)`)
+	expectRows(t, cat, `SELECT id, s, c FROM v ORDER BY id`, nil, nil, [][]any{{"a", "x", 1.5}, {"b", "y", 2.0}})
+	expectRows(t, cat, `SELECT r, b, n FROM seen`, nil, nil, [][]any{{int64(1), "b", int64(3)}})
+	if _, err := cat.Exec(`INSERT INTO v VALUES ('c','z')`); err == nil {
+		t.Fatal("too few values accepted")
+	}
+}

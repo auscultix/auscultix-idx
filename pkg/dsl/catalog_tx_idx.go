@@ -815,15 +815,22 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 }
 
 func (c *Catalog) execInsertRows(mt *managedTable, s *InsertStmt, tx *TxState) (*Result, error) {
+	cols := s.Cols
+	if len(cols) == 0 && len(mt.spec.Columns) > 0 { // INSERT INTO t VALUES (...): every declared column, in order
+		for _, col := range mt.spec.Columns {
+			cols = append(cols, col.Name)
+		}
+		named := *s
+		named.Cols = cols
+		s = &named
+	} else if len(cols) == 0 {
+		cols = []string{"key", "payload"} // a table without declared columns: document key and payload
+	}
 	if err := validateInsertSchema(mt.spec.Columns, s); err != nil {
 		return nil, err
 	}
 	if err := c.acquireWriteLock(tx); err != nil {
 		return nil, err
-	}
-	cols := s.Cols
-	if len(cols) == 0 {
-		cols = []string{"key", "payload"}
 	}
 
 	mt.idxMu.Lock()
