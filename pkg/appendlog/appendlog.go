@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -48,19 +49,33 @@ type RecordInput struct {
 }
 
 type Log struct {
-	text     tokenizer.Selection
-	mu       sync.RWMutex
-	dir      string
-	opts     Options
-	lock     *fsutil.Lock
-	walF     *os.File
-	nextSeq  uint64
-	memDocs  []segment.Document
-	memIndex map[string][]posting.Entry
-	memBytes int64
-	parts    []*segment.Reader
-	partSeq  int
-	chain    []ChainLink
+	text tokenizer.Selection
+	// group commit: writeGen counts WAL writes (under mu); syncedGen is the last one made durable (under syncMu)
+	syncMu    sync.Mutex
+	writeGen  uint64
+	syncedGen uint64
+	mu        sync.RWMutex
+	dir       string
+	opts      Options
+	lock      *fsutil.Lock
+	walF      *os.File
+	nextSeq   uint64
+	memDocs   []segment.Document
+	memIndex  map[string][]posting.Entry
+	memBytes  int64
+
+	// Background sealing: memDocs[:frozenN] (indexed by frozenIdx) are being written as a part
+	// while new appends go to the rest of memDocs and memIndex. One seal runs at a time.
+	sealing     bool
+	sealDone    chan struct{} // closed when the running seal ends
+	frozenN     int
+	frozenIdx   map[string][]posting.Entry
+	frozenBytes int64
+	retryWALs   []string // WAL files of a failed seal, still to be covered by the next part
+	sealErr     error    // last background seal failure, reported by Seal and Close
+	parts       []*segment.Reader
+	partSeq     int
+	chain       []ChainLink
 }
 
 func Open(dir string, opts Options) (*Log, error) {
@@ -189,6 +204,7 @@ func Open(dir string, opts Options) (*Log, error) {
 }
 
 func (l *Log) Close() error {
+	l.waitSeal()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.walF != nil {
@@ -217,10 +233,65 @@ func (l *Log) Append(key string, payload []byte, fields map[string]string) (uint
 
 // AppendBatch writes multiple records in a single lock/WAL batch for maximum throughput.
 func (l *Log) AppendBatch(items []RecordInput) ([]uint64, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	ids, err := l.appendBatch(items)
+	if err != nil {
+		return ids, err
+	}
+	if l.opts.SyncPolicy == fsutil.SyncAlways || l.opts.SyncPolicy == fsutil.SyncBatch {
+		return ids, l.Sync()
+	}
+	return ids, nil
+}
 
-	ids := make([]uint64, 0, len(items))
+// AppendDeferred appends without waiting for the disk: the caller calls Sync once after a group of writes.
+func (l *Log) AppendDeferred(key string, payload []byte, fields map[string]string) (uint64, error) {
+	ids, err := l.appendBatch([]RecordInput{{Key: key, Payload: payload, Fields: fields}})
+	if err != nil {
+		return 0, err
+	}
+	return ids[0], nil
+}
+
+// Sync makes every append so far durable under the "batch" and "always" policies (the ones
+// under which AppendBatch waits for the disk). It runs outside the write lock, so appends
+// continue meanwhile, and concurrent callers share one fsync.
+func (l *Log) Sync() error {
+	if l.opts.SyncPolicy != fsutil.SyncBatch && l.opts.SyncPolicy != fsutil.SyncAlways {
+		return nil
+	}
+	l.syncMu.Lock()
+	defer l.syncMu.Unlock()
+	l.mu.RLock()
+	f, target := l.walF, l.writeGen
+	l.mu.RUnlock()
+	if f == nil || l.syncedGen >= target {
+		return nil // an fsync that started after these writes has already finished
+	}
+	err := f.Sync()
+	if errors.Is(err, os.ErrClosed) {
+		err = nil // rotated by a seal, which synced it
+	}
+	if err == nil {
+		l.syncedGen = target
+	}
+	return err
+}
+
+func (l *Log) appendBatch(items []RecordInput) ([]uint64, error) {
+	l.mu.Lock()
+	ids, job, wait, err := l.appendLocked(items)
+	l.mu.Unlock()
+	if job != nil {
+		go func() { _ = l.runSeal(job) }()
+	}
+	if wait != nil {
+		<-wait // backpressure: the buffer reached twice the part size while a seal runs
+	}
+	return ids, err
+}
+
+func (l *Log) appendLocked(items []RecordInput) (ids []uint64, job *sealJob, wait chan struct{}, err error) {
+	ids = make([]uint64, 0, len(items))
 	var walBuf []byte
 	for _, it := range items {
 		seq := l.nextSeq
@@ -231,99 +302,171 @@ func (l *Log) AppendBatch(items []RecordInput) ([]uint64, error) {
 			Fields:  it.Fields,
 			Payload: append([]byte(nil), it.Payload...),
 		}
-		recBytes, err := json.Marshal(doc)
-		if err != nil {
-			return nil, err
-		}
-		var hdr [8]byte
-		binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(recBytes)))
-		binary.LittleEndian.PutUint32(hdr[4:8], crc32.ChecksumIEEE(recBytes))
-		walBuf = append(walBuf, hdr[:]...)
-		walBuf = append(walBuf, recBytes...)
+		start := len(walBuf)
+		walBuf = append(walBuf, 0, 0, 0, 0, 0, 0, 0, 0)
+		walBuf = segment.AppendWALBody(walBuf, doc)
+		body := walBuf[start+8:]
+		binary.LittleEndian.PutUint32(walBuf[start:start+4], uint32(len(body)))
+		binary.LittleEndian.PutUint32(walBuf[start+4:start+8], crc32.ChecksumIEEE(body))
 
 		l.applyAppend(doc)
 		ids = append(ids, seq)
 	}
 	if l.walF != nil && len(walBuf) > 0 {
 		if _, err := l.walF.Write(walBuf); err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
-		if l.opts.SyncPolicy == fsutil.SyncAlways || l.opts.SyncPolicy == fsutil.SyncBatch {
+		l.writeGen++
+	}
+	pending := len(l.memDocs) - l.frozenN
+	if pending >= l.opts.PartThresholdDocs || (l.opts.PartThresholdBytes > 0 && l.memBytes >= l.opts.PartThresholdBytes) {
+		if !l.sealing {
+			job, err = l.freezeLocked()
+			return ids, job, nil, err
+		}
+		if pending >= 2*l.opts.PartThresholdDocs {
+			return ids, nil, l.sealDone, nil
+		}
+	}
+	return ids, nil, nil, nil
+}
+
+// Seal writes every buffered record into a sealed, hash-chained part and waits for it.
+func (l *Log) Seal() error {
+	for {
+		l.mu.Lock()
+		if l.sealing {
+			ch := l.sealDone
+			l.mu.Unlock()
+			<-ch
+			continue
+		}
+		job, err := l.freezeLocked()
+		if job == nil && err == nil {
+			err, l.sealErr = l.sealErr, nil
+		}
+		l.mu.Unlock()
+		if job == nil || err != nil {
+			return err
+		}
+		return l.runSeal(job)
+	}
+}
+
+// waitSeal waits until no seal is running.
+func (l *Log) waitSeal() {
+	for {
+		l.mu.Lock()
+		ch := l.sealDone
+		busy := l.sealing
+		l.mu.Unlock()
+		if !busy {
+			return
+		}
+		<-ch
+	}
+}
+
+// testSealHook, set by tests only, runs after a part is written and before it is committed.
+var testSealHook func(partDir string) error
+
+type sealJob struct {
+	partID   string
+	docs     []segment.Document
+	index    map[string][]posting.Entry
+	prevHash string
+	wals     []string
+}
+
+// freezeLocked hands the buffered records to a seal job and starts a new WAL for later appends.
+func (l *Log) freezeLocked() (*sealJob, error) {
+	n := len(l.memDocs)
+	if n == 0 || l.sealing {
+		return nil, nil
+	}
+	if l.walF != nil {
+		if l.opts.SyncPolicy == fsutil.SyncBatch || l.opts.SyncPolicy == fsutil.SyncAlways {
 			if err := l.walF.Sync(); err != nil {
 				return nil, err
 			}
 		}
-	}
-	if len(l.memDocs) >= l.opts.PartThresholdDocs || (l.opts.PartThresholdBytes > 0 && l.memBytes >= l.opts.PartThresholdBytes) {
-		if err := l.sealPartLocked(); err != nil {
-			return ids, err
-		}
-	}
-	return ids, nil
-}
-
-// Seal flushes buffered records into a sealed, hash-chained immutable Zstd part.
-func (l *Log) Seal() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.sealPartLocked()
-}
-
-func (l *Log) sealPartLocked() error {
-	if len(l.memDocs) == 0 {
-		return nil
+		_ = l.walF.Close()
+		l.walF = nil
 	}
 	l.partSeq++
-	partID := fmt.Sprintf("part-%06d", l.partSeq)
-	partDir := filepath.Join(l.dir, "parts", partID)
-
-	meta, err := segment.WriteWithOptions(partDir, partID, l.memDocs, l.memIndex, l.opts.Layout)
+	wals := append(l.retryWALs, fmt.Sprintf("append-%06d.wal", l.partSeq))
+	l.retryWALs = nil
+	wf, err := os.OpenFile(filepath.Join(l.dir, fmt.Sprintf("append-%06d.wal", l.partSeq+1)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	r, err := segment.Open(partDir)
-	if err != nil {
-		return err
-	}
-	l.parts = append(l.parts, r)
-
+	l.walF = wf
 	prevHash := "GENESIS"
 	if len(l.chain) > 0 {
 		prevHash = l.chain[len(l.chain)-1].PartHash
 	}
-	partHash, err := hashPartDir(partDir, prevHash)
-	if err != nil {
-		return err
+	job := &sealJob{
+		partID:   fmt.Sprintf("part-%06d", l.partSeq),
+		docs:     append([]segment.Document(nil), l.memDocs...), // the writer sorts its input
+		index:    l.memIndex,
+		prevHash: prevHash,
+		wals:     wals,
 	}
-	l.chain = append(l.chain, ChainLink{
-		PartID:   partID,
-		PrevHash: prevHash,
-		PartHash: partHash,
-		DocCount: meta.DocCount,
-	})
-	chainBytes, _ := json.MarshalIndent(l.chain, "", "  ")
-	if err := fsutil.WriteFileAtomic(filepath.Join(l.dir, "chain.json"), chainBytes, 0644); err != nil {
-		return err
+	l.frozenN, l.frozenIdx, l.frozenBytes = n, l.memIndex, l.memBytes
+	l.memIndex, l.memBytes = map[string][]posting.Entry{}, 0
+	l.sealing, l.sealDone = true, make(chan struct{})
+	return job, nil
+}
+
+// runSeal writes the job's part without holding the lock, then commits it to the chain.
+// On failure the records stay buffered (and in their WAL files) for the next seal.
+func (l *Log) runSeal(job *sealJob) error {
+	partDir := filepath.Join(l.dir, "parts", job.partID)
+	meta, err := segment.WriteWithOptions(partDir, job.partID, job.docs, job.index, l.opts.Layout)
+	if err == nil && testSealHook != nil {
+		err = testSealHook(partDir)
+	}
+	var r *segment.Reader
+	var partHash string
+	if err == nil {
+		r, err = segment.Open(partDir)
+	}
+	if err == nil {
+		partHash, err = hashPartDir(partDir, job.prevHash)
 	}
 
-	l.memDocs = nil
-	l.memIndex = map[string][]posting.Entry{}
-	l.memBytes = 0
-	if l.walF != nil {
-		if l.opts.SyncPolicy == fsutil.SyncBatch || l.opts.SyncPolicy == fsutil.SyncAlways {
-			_ = l.walF.Sync()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err == nil {
+		l.chain = append(l.chain, ChainLink{PartID: job.partID, PrevHash: job.prevHash, PartHash: partHash, DocCount: meta.DocCount})
+		chainBytes, _ := json.MarshalIndent(l.chain, "", "  ")
+		if err = fsutil.WriteFileAtomic(filepath.Join(l.dir, "chain.json"), chainBytes, 0644); err != nil {
+			l.chain = l.chain[:len(l.chain)-1]
 		}
-		_ = l.walF.Close()
 	}
-	newWalPath := filepath.Join(l.dir, fmt.Sprintf("append-%06d.wal", l.partSeq+1))
-	wf, err := os.OpenFile(newWalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
-		return err
+		if r != nil {
+			r.Close()
+		}
+		_ = os.RemoveAll(partDir)
+		for tok, list := range l.frozenIdx {
+			l.memIndex[tok] = append(append([]posting.Entry(nil), list...), l.memIndex[tok]...)
+		}
+		l.memBytes += l.frozenBytes
+		l.retryWALs = job.wals
+		l.sealErr = err
+	} else {
+		l.parts = append(l.parts, r)
+		l.memDocs = append([]segment.Document(nil), l.memDocs[l.frozenN:]...)
+		_ = os.Remove(filepath.Join(l.dir, "append.wal"))
+		for _, w := range job.wals {
+			_ = os.Remove(filepath.Join(l.dir, w))
+		}
 	}
-	l.walF = wf
-	_ = os.Remove(filepath.Join(l.dir, "append.wal"))
-	_ = os.Remove(filepath.Join(l.dir, fmt.Sprintf("append-%06d.wal", l.partSeq)))
-	return nil
+	l.frozenN, l.frozenIdx, l.frozenBytes = 0, nil, 0
+	l.sealing = false
+	close(l.sealDone)
+	return err
 }
 
 // VerifyIntegrity validates the SHA-256 hash chain across all sealed parts.
@@ -408,9 +551,11 @@ func (l *Log) Search(query string, limit int, loadPayload bool) ([]store.SearchH
 
 		var entries []posting.Entry
 		if isPrefix {
-			for k, list := range l.memIndex {
-				if strings.HasPrefix(k, tok) {
-					entries = posting.Union(entries, list)
+			for _, idx := range []map[string][]posting.Entry{l.frozenIdx, l.memIndex} {
+				for k, list := range idx {
+					if strings.HasPrefix(k, tok) {
+						entries = posting.Union(entries, list)
+					}
 				}
 			}
 			for _, p := range l.parts {
@@ -421,6 +566,9 @@ func (l *Log) Search(query string, limit int, loadPayload bool) ([]store.SearchH
 				entries = posting.Union(entries, pe)
 			}
 		} else {
+			if list, ok := l.frozenIdx[tok]; ok {
+				entries = posting.Union(entries, list)
+			}
 			if list, ok := l.memIndex[tok]; ok {
 				entries = posting.Union(entries, list)
 			}
@@ -611,8 +759,8 @@ func (l *Log) replayWAL(walPath string) error {
 			needTruncate = true
 			break
 		}
-		var doc segment.Document
-		if json.Unmarshal(body, &doc) != nil {
+		doc, derr := segment.DecodeWALBody(body)
+		if derr != nil {
 			needTruncate = true
 			break
 		}
@@ -696,14 +844,33 @@ func (l *Log) GetMany(ids []uint64) ([]segment.Document, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	out := make([]segment.Document, 0, len(ids))
+	var need []uint64
 	for _, id := range ids {
-		d, ok, err := l.getLocked(id)
+		idx := sort.Search(len(l.memDocs), func(i int) bool { return l.memDocs[i].ID >= id })
+		if idx < len(l.memDocs) && l.memDocs[idx].ID == id {
+			out = append(out, l.memDocs[idx])
+		} else {
+			need = append(need, id)
+		}
+	}
+	// one pass per part, unpacking each block once
+	for i := len(l.parts) - 1; i >= 0 && len(need) > 0; i-- {
+		batch, err := l.parts[i].GetDocsBatch(need)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			out = append(out, *d)
+		if len(batch) == 0 {
+			continue
 		}
+		rem := need[:0]
+		for _, id := range need {
+			if d, ok := batch[id]; ok {
+				out = append(out, *d)
+			} else {
+				rem = append(rem, id)
+			}
+		}
+		need = rem
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil

@@ -6,6 +6,7 @@ package store
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -300,6 +301,28 @@ func (s *Store) Close() error {
 // If key is non-empty and already exists, the previous version is tombstoned (upsert semantics).
 // Under SyncAlways, concurrent Put calls coalesce into a single Group Commit fsync.
 func (s *Store) Put(key string, payload []byte, fields map[string]string) (uint64, error) {
+	return s.put(key, payload, fields, true)
+}
+
+// PutDeferred is Put without waiting for the disk: the caller calls Sync once after a group of writes.
+func (s *Store) PutDeferred(key string, payload []byte, fields map[string]string) (uint64, error) {
+	return s.put(key, payload, fields, false)
+}
+
+// Sync makes the writes so far durable when the policy is "always" (the policy under which Put
+// waits for the disk); other policies sync on flush. Concurrent callers share one fsync.
+func (s *Store) Sync() error {
+	if s.opts.SyncPolicy != fsutil.SyncAlways {
+		return nil
+	}
+	err := s.syncWALGroup()
+	if errors.Is(err, os.ErrClosed) {
+		return nil // the WAL was rotated by a flush, which synced it
+	}
+	return err
+}
+
+func (s *Store) put(key string, payload []byte, fields map[string]string, wait bool) (uint64, error) {
 	s.mu.Lock()
 	if key != "" {
 		if oldID, ok := s.findDocIDByKeyLocked(key); ok {
@@ -329,7 +352,7 @@ func (s *Store) Put(key string, payload []byte, fields map[string]string) (uint6
 		}
 		flushed = true
 	}
-	syncAlways := s.opts.SyncPolicy == fsutil.SyncAlways
+	syncAlways := wait && s.opts.SyncPolicy == fsutil.SyncAlways
 	s.mu.Unlock()
 
 	if syncAlways && !flushed {
@@ -1015,16 +1038,11 @@ func (s *Store) applyPut(doc segment.Document) {
 }
 
 func encodeWALRecord(op byte, doc segment.Document) ([]byte, error) {
-	recBytes, err := json.Marshal(doc)
-	if err != nil {
-		return nil, err
-	}
-	buf := make([]byte, 9+len(recBytes))
+	buf := make([]byte, 9, 9+64+len(doc.Payload)+len(doc.Key))
 	buf[0] = op
-	binary.LittleEndian.PutUint32(buf[1:5], uint32(len(recBytes)))
-	copy(buf[9:], recBytes)
-	crc := crc32.ChecksumIEEE(buf[9:])
-	binary.LittleEndian.PutUint32(buf[5:9], crc)
+	buf = segment.AppendWALBody(buf, doc)
+	binary.LittleEndian.PutUint32(buf[1:5], uint32(len(buf)-9))
+	binary.LittleEndian.PutUint32(buf[5:9], crc32.ChecksumIEEE(buf[9:]))
 	return buf, nil
 }
 
@@ -1118,8 +1136,8 @@ func (s *Store) replayWAL(walPath string) error {
 			needTruncate = true
 			break
 		}
-		var doc segment.Document
-		if json.Unmarshal(body, &doc) != nil {
+		doc, derr := segment.DecodeWALBody(body)
+		if derr != nil {
 			needTruncate = true
 			break
 		}

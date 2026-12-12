@@ -9,7 +9,8 @@ package dsl
 //	analytics  wide scans and aggregates: mutable, column layout with zone maps, no full-text index
 //	search     free text: mutable, row and full-text index (all text columns, or fulltext='a,b')
 //	kv         key-value: exactly one primary-key column, looked up by that key
-//	timeseries readings over time: append-only, a required time column (time='col') that is indexed
+//	timeseries readings over time: append-only, rows plus column chunks (window aggregates read
+//	           columns), a required time column (time='col') that is indexed
 //
 // Tables created without a type keep the original behaviour (hybrid layout, every field in the full-text index).
 
@@ -27,7 +28,7 @@ var tableTypes = map[string]struct {
 	"analytics":  {"mutable", "columnar", "", "none"},
 	"search":     {"mutable", "hybrid", "", "all"},
 	"kv":         {"mutable", "row", "", "none"},
-	"timeseries": {"append_only", "row", "batch", "none"},
+	"timeseries": {"append_only", "hybrid", "batch", "none"},
 }
 
 // applyTableType fills unset storage options from the type and checks the type's rules.

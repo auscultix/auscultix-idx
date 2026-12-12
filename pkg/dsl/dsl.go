@@ -32,6 +32,9 @@ type Result struct {
 type Target interface {
 	IsAppendOnly() bool
 	Put(key string, payload []byte, fields map[string]string) (uint64, error)
+	// PutDeferred writes without waiting for the disk; Sync then makes a group of writes durable.
+	PutDeferred(key string, payload []byte, fields map[string]string) (uint64, error)
+	Sync() error
 	Get(id uint64) (*segment.Document, bool, error)
 	GetByKey(key string) (*segment.Document, bool, error)
 	Delete(id uint64) error
@@ -60,6 +63,10 @@ func (m MutableTarget) GetByKey(k string) (*segment.Document, bool, error) {
 	return m.S.GetByKey(k)
 }
 func (m MutableTarget) Delete(id uint64) error { return m.S.Delete(id) }
+func (m MutableTarget) PutDeferred(k string, p []byte, f map[string]string) (uint64, error) {
+	return m.S.PutDeferred(k, p, f)
+}
+func (m MutableTarget) Sync() error { return m.S.Sync() }
 func (m MutableTarget) DeleteMany(ids []uint64) error {
 	return m.S.DeleteMany(ids)
 }
@@ -89,6 +96,10 @@ func (a AppendTarget) IsAppendOnly() bool { return true }
 func (a AppendTarget) Put(k string, p []byte, f map[string]string) (uint64, error) {
 	return a.L.Append(k, p, f)
 }
+func (a AppendTarget) PutDeferred(k string, p []byte, f map[string]string) (uint64, error) {
+	return a.L.AppendDeferred(k, p, f)
+}
+func (a AppendTarget) Sync() error                                    { return a.L.Sync() }
 func (a AppendTarget) Get(id uint64) (*segment.Document, bool, error) { return a.L.Get(id) }
 func (a AppendTarget) GetByKey(k string) (*segment.Document, bool, error) {
 	return nil, false, fmt.Errorf("append-only store does not support key lookup")

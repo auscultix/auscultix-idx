@@ -14,7 +14,7 @@
     | `analytics` | mutable, columnar | none | zone-map aggregates |
     | `search` | mutable, hybrid | all text columns, or `fulltext='a,b'` | |
     | `kv` | mutable, row | none | exactly one PRIMARY KEY column |
-    | `timeseries` | append-only, row, batched fsync | none | `time='<col>'` required, NOT NULL and indexed |
+    | `timeseries` | append-only, hybrid, batched fsync | none | `time='<col>'` required, NOT NULL and indexed |
 
     Without `type` a table keeps the original behaviour (hybrid layout, every field in the full-text index).
   - Columns not in the full-text index are still searched correctly (`=`, `CONTAINS`, `MATCH`, `LIKE`) by scanning.
@@ -47,3 +47,10 @@ Each segment stores its fields column by column, after Parquet and ORC:
 - **Bloom filter** per column over the lower-cased values (`colmeta.json` holds pages and statistics; `columns.zst` holds chunks, dictionaries and filters).
 - Indexed `SELECT`s and joins that name their columns read only those columns' pages for the matching rows instead of unpacking whole row blocks; aggregates read columns for rows on disk and include rows not yet flushed.
 - Segments written by earlier builds (one zstd frame per column) are still read; the fast paths skip them (they stored `''` as NULL) and compaction rewrites them in the current format.
+
+## Streaming ingest (append-only tables: `log`, `timeseries`)
+- A multi-row `INSERT` (and `UPDATE`, and a transaction's commit) writes all its rows and then syncs once, instead of once per row; concurrent writers share one fsync.
+- When the buffer reaches a part's size it is frozen and sealed (compressed, written, hash-chained) in the background while new rows go to a fresh buffer and WAL file; readers see frozen rows until the part is committed. If the buffer reaches twice the part size while a seal runs, writers wait for it.
+- A failed seal keeps its rows buffered and in their WAL files; the next seal covers them, and `SEAL`/close report the error. After a crash during a seal, opening drops the unfinished part and replays both WAL files.
+- WAL records are binary (JSON records written by earlier builds are still replayed), for both append-only and mutable tables.
+- Measured with 200k capture-like rows (5 fields + 200-byte payload) while a reader polls a time window: Go API 104k rows/s (sync per batch), SQL `INSERT` of 500 rows into a `timeseries` table 64k rows/s, window query 4.7 ms on average during ingest (`IDX_STREAMBENCH=200000 go test ./pkg/dsl -run TestStreamBench -v`).

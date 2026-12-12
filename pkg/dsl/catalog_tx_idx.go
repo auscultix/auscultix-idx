@@ -308,7 +308,7 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 					continue
 				}
 			}
-			newID, err := mt.target.Put(doc.Key, doc.Payload, doc.Fields)
+			newID, err := mt.target.PutDeferred(doc.Key, doc.Payload, doc.Fields)
 			if err != nil {
 				mt.idxMu.Unlock()
 				return total, err
@@ -316,6 +316,10 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 			doc.ID = newID
 			mt.indexDocLocked(doc)
 			total++
+		}
+		if err := mt.target.Sync(); err != nil { // durable before the journal is removed
+			mt.idxMu.Unlock()
+			return total, err
 		}
 		if ent.NextSeq > mt.spec.NextSeq {
 			mt.spec.NextSeq = ent.NextSeq
@@ -690,7 +694,19 @@ func (c *Catalog) execCreateIndex(s *CreateIndexStmt) (*Result, error) {
 	return &Result{Command: "CREATE INDEX", Affected: 1}, nil
 }
 
+// execInsertTable writes the rows without waiting for the disk and then syncs once, so a
+// multi-row INSERT costs one fsync instead of one per row.
 func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) (*Result, error) {
+	res, err := c.execInsertRows(mt, s, tx)
+	if tx == nil || !tx.IsActive() {
+		if serr := mt.target.Sync(); err == nil && serr != nil {
+			return nil, serr
+		}
+	}
+	return res, err
+}
+
+func (c *Catalog) execInsertRows(mt *managedTable, s *InsertStmt, tx *TxState) (*Result, error) {
 	if err := validateInsertSchema(mt.spec.Columns, s); err != nil {
 		return nil, err
 	}
@@ -816,7 +832,7 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 					mt.unindexDocLocked(*prevDoc)
 					_ = mt.target.Delete(existingID)
 				}
-				newID, err := mt.target.Put(key, payload, fields)
+				newID, err := mt.target.PutDeferred(key, payload, fields)
 				if err != nil {
 					return nil, err
 				}
@@ -906,7 +922,7 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				}
 				mt.unindexDocLocked(*prevDoc)
 				_ = mt.target.Delete(existingID)
-				newID, err := mt.target.Put(newKey, newPayload, newFields)
+				newID, err := mt.target.PutDeferred(newKey, newPayload, newFields)
 				if err != nil {
 					return nil, err
 				}
@@ -941,7 +957,7 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 			continue
 		}
 
-		id, err := mt.target.Put(key, payload, fields)
+		id, err := mt.target.PutDeferred(key, payload, fields)
 		if err != nil {
 			return nil, err
 		}
@@ -978,6 +994,16 @@ func fetchTableCandidatesCols(mt *managedTable, where Expr, cols []string) ([]se
 }
 
 func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) (*Result, error) {
+	res, err := c.execUpdateRows(mt, s, tx)
+	if tx == nil || !tx.IsActive() {
+		if serr := mt.target.Sync(); err == nil && serr != nil {
+			return nil, serr
+		}
+	}
+	return res, err
+}
+
+func (c *Catalog) execUpdateRows(mt *managedTable, s *UpdateStmt, tx *TxState) (*Result, error) {
 	if mt.target.IsAppendOnly() {
 		return nil, fmt.Errorf("append-only store is immutable (UPDATE not allowed)")
 	}
@@ -1076,7 +1102,7 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 			mt.indexDocLocked(prev)
 			return nil, err
 		}
-		newID, err := mt.target.Put(newKey, newPayload, newFields)
+		newID, err := mt.target.PutDeferred(newKey, newPayload, newFields)
 		if err != nil {
 			return nil, err
 		}
