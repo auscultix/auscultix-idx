@@ -238,6 +238,7 @@ var supportedScalarFuncs = map[string]bool{
 	"SUBSTRING": true,
 	"LENGTH":    true,
 	"PARSE":     true,
+	"ANALYZE":   true,
 }
 
 func init() {

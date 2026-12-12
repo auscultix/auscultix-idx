@@ -368,7 +368,9 @@ func evalColExpr(cols map[string]*columnar.ColumnData, rIdx int, ex Expr) bool {
 			return compareValues(val, e.Val) >= 0
 		case "LIKE":
 			return matchLike(strings.ToLower(val), strings.ToLower(e.Val))
-		case "CONTAINS", "MATCH":
+		case "CONTAINS":
+			return containsFold(val, e.Val)
+		case "MATCH":
 			return strings.Contains(strings.ToLower(val), strings.ToLower(e.Val))
 		}
 	}

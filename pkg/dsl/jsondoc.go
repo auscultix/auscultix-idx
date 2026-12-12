@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"auscultix-idx/pkg/segment"
 )
@@ -311,6 +312,9 @@ func evalJSONFunc(name string, args []ScalarExpr, d segment.Document) (val strin
 	if name == "PARSE" {
 		return evalParse(args, d)
 	}
+	if name == "ANALYZE" {
+		return evalAnalyze(args, d)
+	}
 	if !jsonFuncs[name] {
 		return "", false, false
 	}
@@ -568,4 +572,23 @@ func mergePatch(target, patch any) any {
 		tm[k] = mergePatch(tm[k], v)
 	}
 	return tm
+}
+
+// containsFold is CONTAINS: case-insensitive for text; when either side is not valid UTF-8
+// (binary data) only ASCII letters fold and other bytes compare exactly.
+func containsFold(val, needle string) bool {
+	if utf8.ValidString(val) && utf8.ValidString(needle) {
+		return strings.Contains(strings.ToLower(val), strings.ToLower(needle))
+	}
+	return bytes.Contains(asciiFold(val), asciiFold(needle))
+}
+
+func asciiFold(s string) []byte {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 32
+		}
+	}
+	return b
 }

@@ -17,6 +17,7 @@ import (
 	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/segment"
 	"auscultix-idx/pkg/store"
+	"auscultix-idx/pkg/tokenizer"
 )
 
 type TableSpec struct {
@@ -34,6 +35,8 @@ type TableSpec struct {
 	FullText   string      `json:"fulltext,omitempty"` // "all", "none" or a comma list of columns
 	TimeCol    string      `json:"timeCol,omitempty"`  // timeseries
 	Parse      string      `json:"parse,omitempty"`    // format of the payload, for pipelines (raw)
+	// Analyzers are copies of the tokenizing rules of columns with their own (column -> rules)
+	Analyzers map[string]tokenizer.Spec `json:"analyzers,omitempty"`
 }
 
 type catalogFile struct {
@@ -42,6 +45,7 @@ type catalogFile struct {
 	Formats   []FormatSpec         `json:"formats,omitempty"`
 	Pipelines []PipelineSpec       `json:"pipelines,omitempty"`
 	Matchers  []MatcherSpec        `json:"matchers,omitempty"`
+	Analyzers []tokenizer.Spec     `json:"analyzers,omitempty"`
 }
 
 type managedTable struct {
@@ -68,6 +72,7 @@ type Catalog struct {
 	formats      map[string]FormatSpec
 	pipes        map[string]*pipeline
 	matchers     map[string]*matcher
+	analyzers    map[string]tokenizer.Spec
 	txLockMu     sync.Mutex
 	activeWriter *TxState
 	// BusyTimeout is how long a write waits for another transaction to finish (default 10s).
@@ -86,12 +91,13 @@ func OpenCatalog(dir string) (*Catalog, error) {
 	fsutil.CleanupTempEntries(dir)
 
 	c := &Catalog{
-		dir:      dir,
-		lock:     lock,
-		tables:   map[string]*managedTable{},
-		formats:  map[string]FormatSpec{},
-		pipes:    map[string]*pipeline{},
-		matchers: map[string]*matcher{},
+		dir:       dir,
+		lock:      lock,
+		tables:    map[string]*managedTable{},
+		formats:   map[string]FormatSpec{},
+		pipes:     map[string]*pipeline{},
+		matchers:  map[string]*matcher{},
+		analyzers: map[string]tokenizer.Spec{},
 	}
 	var pipeSpecs []PipelineSpec
 	var matcherSpecs []MatcherSpec
@@ -110,6 +116,13 @@ func OpenCatalog(dir string) (*Catalog, error) {
 				return nil, fmt.Errorf("open table %s: %w", name, err)
 			}
 			c.tables[strings.ToLower(name)] = mt
+		}
+		for _, a := range cf.Analyzers {
+			if err := registerAnalyzer(c, a); err != nil {
+				_ = c.Close()
+				return nil, fmt.Errorf("analyzer %s: %w", a.Name, err)
+			}
+			c.analyzers[a.Name] = a
 		}
 		for _, f := range cf.Formats {
 			if err := registerFormat(c, f); err != nil {
@@ -158,6 +171,9 @@ func (c *Catalog) Close() error {
 	for name := range c.formats {
 		unregisterFormat(c, name)
 	}
+	for name := range c.analyzers {
+		unregisterAnalyzer(c, name)
+	}
 	_, jerr := os.Stat(c.journalPath())
 	pending := jerr == nil // a commit still to be replayed: the indexes may not match the rows
 	for _, mt := range c.tables {
@@ -191,6 +207,7 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 			Layout:     layout,
 			SyncPolicy: fsutil.SyncPolicy(spec.Sync),
 			FullText:   spec.FullText,
+			Analyzers:  spec.Analyzers,
 		})
 		if err != nil {
 			return nil, err
@@ -211,6 +228,7 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 			Layout:     layout,
 			SyncPolicy: fsutil.SyncPolicy(spec.Sync),
 			FullText:   spec.FullText,
+			Analyzers:  spec.Analyzers,
 		})
 		if err != nil {
 			return nil, err
@@ -250,6 +268,10 @@ func (c *Catalog) persistLocked() error {
 	for _, m := range c.matchers {
 		cf.Matchers = append(cf.Matchers, m.spec)
 	}
+	for _, a := range c.analyzers {
+		cf.Analyzers = append(cf.Analyzers, a)
+	}
+	sort.Slice(cf.Analyzers, func(i, j int) bool { return cf.Analyzers[i].Name < cf.Analyzers[j].Name })
 	sort.Slice(cf.Matchers, func(i, j int) bool { return cf.Matchers[i].Name < cf.Matchers[j].Name })
 	raw, err := json.MarshalIndent(cf, "", "  ")
 	if err != nil {
@@ -333,6 +355,8 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 			res, execErr = c.execCreatePipeline(s)
 		case *CreateMatcherStmt:
 			res, execErr = c.execCreateMatcher(s)
+		case *CreateAnalyzerStmt:
+			res, execErr = c.execCreateAnalyzer(s)
 		case *DropObjectStmt:
 			res, execErr = c.execDropObject(s)
 		case *ShowObjectsStmt:
@@ -1300,6 +1324,11 @@ func (c *Catalog) execCreateTable(s *CreateTableStmt) (*Result, error) {
 		FullText:   s.Options["fulltext"],
 		TimeCol:    s.Options["time"],
 		Parse:      s.Options["parse"],
+	}
+	if an, err := c.resolveTableAnalyzers(s.Options["analyzers"]); err != nil {
+		return nil, err
+	} else {
+		spec.Analyzers = an
 	}
 	if spec.Parse != "" {
 		if _, ok := c.formats[spec.Parse]; !ok {

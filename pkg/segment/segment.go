@@ -4,6 +4,7 @@
 package segment
 
 import (
+	"bufio"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -84,6 +85,7 @@ type Reader struct {
 	Dead       map[uint64]bool
 	Cols       *columnar.Reader
 	postF      *os.File
+	dict       *termDict // format 2 term dictionary (nil: Terms holds format 1)
 	docsF      *os.File
 	zstdDec    *zstd.Decoder
 	deadMu     sync.RWMutex
@@ -270,7 +272,8 @@ func WriteWithOptions(dir, id string, docs []Document, inverted map[string][]pos
 	// 2. Write Bloom + Sorted Term Dictionary + Delta-Varint Postings (row / hybrid)
 	var terms []string
 	var postOff uint64
-	var termsComp, bloomBytes []byte
+	var bloomBytes []byte
+	var termsLen int64
 	if layout != LayoutColumnar {
 		terms = make([]string, 0, len(inverted))
 		for t := range inverted {
@@ -289,30 +292,27 @@ func WriteWithOptions(dir, id string, docs []Document, inverted map[string][]pos
 				_ = postF.Close()
 			}
 		}()
-
-		var dictBuf []byte
-		var tmp8 [8]byte
+		postW := bufio.NewWriterSize(postF, 1<<20)
 		for _, term := range terms {
 			bf.Add([]byte(term))
-			plist := inverted[term]
-			sort.Slice(plist, func(i, j int) bool { return plist[i].DocID < plist[j].DocID })
-			encoded := posting.Encode(plist)
-			if _, err := postF.Write(encoded); err != nil {
-				return nil, err
+		}
+		var base uint64
+		if len(docs) > 0 {
+			base = docs[0].ID
+			for _, d := range docs {
+				if d.ID < base {
+					base = d.ID
+				}
 			}
-
-			// [termLen(2B)][term][offset(8B)][len(4B)][df(4B)]
-			binary.LittleEndian.PutUint16(tmp8[0:2], uint16(len(term)))
-			dictBuf = append(dictBuf, tmp8[0:2]...)
-			dictBuf = append(dictBuf, term...)
-			binary.LittleEndian.PutUint64(tmp8[0:8], postOff)
-			dictBuf = append(dictBuf, tmp8[0:8]...)
-			binary.LittleEndian.PutUint32(tmp8[0:4], uint32(len(encoded)))
-			dictBuf = append(dictBuf, tmp8[0:4]...)
-			binary.LittleEndian.PutUint32(tmp8[0:4], uint32(len(plist)))
-			dictBuf = append(dictBuf, tmp8[0:4]...)
-
-			postOff += uint64(len(encoded))
+		}
+		dictLen, pl, err := writeTermDict(tmpDir, terms, inverted, base, postW, enc)
+		if err != nil {
+			return nil, err
+		}
+		postOff = uint64(pl)
+		termsLen = dictLen
+		if err := postW.Flush(); err != nil {
+			return nil, err
 		}
 		if err := postF.Sync(); err != nil {
 			return nil, err
@@ -323,11 +323,7 @@ func WriteWithOptions(dir, id string, docs []Document, inverted map[string][]pos
 		postClosed = true
 
 		bloomBytes = bf.MarshalBinary()
-		termsComp = enc.EncodeAll(dictBuf, nil)
 		if err := os.WriteFile(filepath.Join(tmpDir, "bloom.bin"), bloomBytes, 0644); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(filepath.Join(tmpDir, "terms.zst"), termsComp, 0644); err != nil {
 			return nil, err
 		}
 	}
@@ -351,7 +347,7 @@ func WriteWithOptions(dir, id string, docs []Document, inverted map[string][]pos
 		}
 	}
 
-	compTotal := int64(blkOffset) + int64(postOff) + int64(len(termsComp)) + docIdxCompLen + int64(len(bloomBytes)) + colBytes
+	compTotal := int64(blkOffset) + int64(postOff) + termsLen + docIdxCompLen + int64(len(bloomBytes)) + colBytes
 	checksums, err := computeDirChecksums(tmpDir)
 	if err != nil {
 		return nil, err
@@ -411,6 +407,7 @@ func Open(dir string) (*Reader, error) {
 
 	var bf *bloom.Filter
 	var terms []termEntry
+	var td *termDict
 	if meta.Layout != LayoutColumnar {
 		bfBytes, err := os.ReadFile(filepath.Join(dir, "bloom.bin"))
 		if err != nil {
@@ -423,30 +420,37 @@ func Open(dir string) (*Reader, error) {
 			return nil, err
 		}
 
-		dictComp, err := os.ReadFile(filepath.Join(dir, "terms.zst"))
-		if err != nil {
-			dec.Close()
-			return nil, err
-		}
-		dictRaw, err := dec.DecodeAll(dictComp, nil)
-		if err != nil {
-			dec.Close()
-			return nil, err
-		}
-		terms = make([]termEntry, 0, meta.TermCount)
-		for pos := 0; pos+2 <= len(dictRaw); {
-			tLen := int(binary.LittleEndian.Uint16(dictRaw[pos : pos+2]))
-			pos += 2
-			if pos+tLen+16 > len(dictRaw) {
-				break
+		if _, err := os.Stat(filepath.Join(dir, termIdxFile)); err == nil {
+			if td, err = openTermDict(dir, dec); err != nil {
+				dec.Close()
+				return nil, err
 			}
-			term := string(dictRaw[pos : pos+tLen])
-			pos += tLen
-			off := binary.LittleEndian.Uint64(dictRaw[pos : pos+8])
-			length := binary.LittleEndian.Uint32(dictRaw[pos+8 : pos+12])
-			df := binary.LittleEndian.Uint32(dictRaw[pos+12 : pos+16])
-			pos += 16
-			terms = append(terms, termEntry{Term: term, Offset: off, Length: length, DF: df})
+		} else {
+			dictComp, err := os.ReadFile(filepath.Join(dir, "terms.zst"))
+			if err != nil {
+				dec.Close()
+				return nil, err
+			}
+			dictRaw, err := dec.DecodeAll(dictComp, nil)
+			if err != nil {
+				dec.Close()
+				return nil, err
+			}
+			terms = make([]termEntry, 0, meta.TermCount)
+			for pos := 0; pos+2 <= len(dictRaw); {
+				tLen := int(binary.LittleEndian.Uint16(dictRaw[pos : pos+2]))
+				pos += 2
+				if pos+tLen+16 > len(dictRaw) {
+					break
+				}
+				term := string(dictRaw[pos : pos+tLen])
+				pos += tLen
+				off := binary.LittleEndian.Uint64(dictRaw[pos : pos+8])
+				length := binary.LittleEndian.Uint32(dictRaw[pos+8 : pos+12])
+				df := binary.LittleEndian.Uint32(dictRaw[pos+12 : pos+16])
+				pos += 16
+				terms = append(terms, termEntry{Term: term, Offset: off, Length: length, DF: df})
+			}
 		}
 	}
 
@@ -487,12 +491,14 @@ func Open(dir string) (*Reader, error) {
 	if meta.Layout != LayoutColumnar {
 		postF, err = os.Open(filepath.Join(dir, "postings.dat"))
 		if err != nil {
+			td.close()
 			dec.Close()
 			return nil, err
 		}
 		docsF, err = os.Open(filepath.Join(dir, "docs.zst"))
 		if err != nil {
 			_ = postF.Close()
+			td.close()
 			dec.Close()
 			return nil, err
 		}
@@ -526,6 +532,7 @@ func Open(dir string) (*Reader, error) {
 		Meta:    meta,
 		Bloom:   bf,
 		Terms:   terms,
+		dict:    td,
 		Docs:    locs,
 		Keys:    keyLocs,
 		Dead:    dead,
@@ -587,6 +594,7 @@ func (r *Reader) Release() {
 		_ = r.postF.Close()
 		r.postF = nil
 	}
+	r.dict.close()
 	if r.docsF != nil {
 		_ = r.docsF.Close()
 		r.docsF = nil
@@ -629,6 +637,13 @@ func (r *Reader) LookupTerm(term string) ([]posting.Entry, error) {
 	if !r.Bloom.MayContain([]byte(term)) {
 		return nil, nil
 	}
+	if r.dict != nil {
+		entries, err := r.dict.lookup(term, r.postF)
+		if err != nil {
+			return nil, err
+		}
+		return r.dropDead(entries), nil
+	}
 	idx := sort.Search(len(r.Terms), func(i int) bool {
 		return r.Terms[i].Term >= term
 	})
@@ -656,8 +671,30 @@ func (r *Reader) LookupTerm(term string) ([]posting.Entry, error) {
 	return live, nil
 }
 
+func (r *Reader) dropDead(entries []posting.Entry) []posting.Entry {
+	r.deadMu.RLock()
+	defer r.deadMu.RUnlock()
+	if len(r.Dead) == 0 {
+		return entries
+	}
+	live := entries[:0]
+	for _, e := range entries {
+		if !r.Dead[e.DocID] {
+			live = append(live, e)
+		}
+	}
+	return live
+}
+
 // LookupPrefix returns unioned postings for all terms starting with prefix.
 func (r *Reader) LookupPrefix(prefix string) ([]posting.Entry, error) {
+	if r.dict != nil && r.postF != nil {
+		acc, err := r.dict.lookupPrefix(prefix, r.postF)
+		if err != nil {
+			return nil, err
+		}
+		return r.dropDead(acc), nil
+	}
 	if r.postF == nil || len(r.Terms) == 0 {
 		return nil, nil
 	}

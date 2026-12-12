@@ -15,6 +15,7 @@ import (
 	"auscultix-idx/pkg/appendlog"
 	"auscultix-idx/pkg/segment"
 	"auscultix-idx/pkg/store"
+	"auscultix-idx/pkg/tokenizer"
 )
 
 type Result struct {
@@ -45,6 +46,8 @@ type Target interface {
 	GetMany(ids []uint64) ([]segment.Document, error)
 	ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool, error)
 	TextIndexed(col string) bool
+	ColumnAnalyzer(col string) *tokenizer.Analyzer
+	SearchTerms(terms []string, limit int, loadPayload bool) ([]store.SearchHit, error)
 	SegmentsSnapshot() ([]*segment.Reader, []segment.Document)
 	Flush() error
 	Compact() error
@@ -76,6 +79,12 @@ func (m MutableTarget) Search(q string, l int, p bool) ([]store.SearchHit, error
 }
 func (m MutableTarget) AllDocs() ([]segment.Document, error) { return m.S.AllDocs() }
 func (m MutableTarget) TextIndexed(col string) bool          { return m.S.TextIndexed(col) }
+func (m MutableTarget) ColumnAnalyzer(col string) *tokenizer.Analyzer {
+	return m.S.ColumnAnalyzer(col)
+}
+func (m MutableTarget) SearchTerms(t []string, l int, p bool) ([]store.SearchHit, error) {
+	return m.S.SearchTerms(t, l, p)
+}
 func (m MutableTarget) ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool, error) {
 	return m.S.ProjectMany(ids, cols)
 }
@@ -118,6 +127,12 @@ func (a AppendTarget) Search(q string, l int, p bool) ([]store.SearchHit, error)
 }
 func (a AppendTarget) AllDocs() ([]segment.Document, error) { return a.L.AllDocs() }
 func (a AppendTarget) TextIndexed(col string) bool          { return a.L.TextIndexed(col) }
+func (a AppendTarget) ColumnAnalyzer(col string) *tokenizer.Analyzer {
+	return a.L.ColumnAnalyzer(col)
+}
+func (a AppendTarget) SearchTerms(t []string, l int, p bool) ([]store.SearchHit, error) {
+	return a.L.SearchTerms(t, l, p)
+}
 func (a AppendTarget) ProjectMany(ids []uint64, cols []string) ([]segment.Document, bool, error) {
 	return a.L.ProjectMany(ids, cols)
 }
@@ -433,10 +448,38 @@ func fetchCandidatesLimit(target Target, where Expr, limit int) ([]segment.Docum
 		}
 	}
 
-	if idxQ, ok := extractIndexSeed(where, target.TextIndexed); ok && idxQ != "" {
-		hits, err := target.Search(idxQ, limit, true)
-		if err != nil {
-			return nil, err
+	if sd, ok := extractIndexSeed(where, target); ok {
+		var hits []store.SearchHit
+		var err error
+		if len(sd.legacy) > 0 {
+			lim := limit
+			if len(sd.terms) > 0 {
+				lim = -1
+			}
+			if hits, err = target.Search(strings.Join(sd.legacy, " "), lim, true); err != nil {
+				return nil, err
+			}
+		}
+		if len(sd.terms) > 0 {
+			th, err := target.SearchTerms(sd.terms, -1, true)
+			if err != nil {
+				return nil, err
+			}
+			if len(sd.legacy) > 0 {
+				keep := make(map[uint64]bool, len(th))
+				for _, h := range th {
+					keep[h.DocID] = true
+				}
+				w := hits[:0]
+				for _, h := range hits {
+					if keep[h.DocID] {
+						w = append(w, h)
+					}
+				}
+				hits = w
+			} else {
+				hits = th
+			}
 		}
 		out := make([]segment.Document, 0, len(hits))
 		for _, h := range hits {
@@ -453,41 +496,91 @@ func fetchCandidatesLimit(target Target, where Expr, limit int) ([]segment.Docum
 	return target.AllDocs()
 }
 
-// extractIndexSeed extracts a sound inverted-index pre-filter query when possible.
-func extractIndexSeed(ex Expr, indexed func(string) bool) (string, bool) {
+// indexSeed is a sound inverted-index pre-filter: rows that can match have all of it. legacy
+// words go through the query syntax of the standard rules; terms are exact stored terms from
+// columns with their own analyzer.
+type indexSeed struct {
+	legacy []string
+	terms  []string
+}
+
+func (s indexSeed) empty() bool { return len(s.legacy) == 0 && len(s.terms) == 0 }
+
+// extractIndexSeed extracts a sound inverted-index pre-filter when possible.
+func extractIndexSeed(ex Expr, target Target) (indexSeed, bool) {
 	switch e := ex.(type) {
 	case *CompareExpr:
-		if e.Col == "key" || e.Col == "doc_id" || e.ValCol != "" {
-			return "", false
+		if e.Col == "key" || e.Col == "doc_id" || e.ValCol != "" || isVirtualCol(e.Col) {
+			return indexSeed{}, false
 		}
-		if !indexed(e.Col) {
-			return "", false // the column's text is not in the full-text index: scan instead
+		if an := target.ColumnAnalyzer(e.Col); an != nil {
+			scoped := func(ts []string) indexSeed {
+				seen := map[string]bool{}
+				var sd indexSeed
+				for _, t := range ts {
+					if t != "" && !seen[t] {
+						seen[t] = true
+						sd.terms = append(sd.terms, e.Col+":"+t)
+					}
+				}
+				return sd
+			}
+			switch e.Op {
+			case "=": // the same rules on the same value give the same terms
+				if sd := scoped(an.Terms([]byte(e.Val))); !sd.empty() {
+					return sd, true
+				}
+			case "CONTAINS":
+				if ts, ok := an.SubstringTerms([]byte(e.Val), true); ok {
+					return scoped(ts), true
+				}
+			case "MATCH":
+				var all []string
+				for _, w := range strings.Fields(e.Val) {
+					if strings.HasPrefix(w, "-") || strings.HasSuffix(w, "*") || strings.EqualFold(w, "or") {
+						if strings.EqualFold(w, "or") {
+							return indexSeed{}, false
+						}
+						continue
+					}
+					ts, ok := an.SubstringTerms([]byte(w), true)
+					if !ok {
+						return indexSeed{}, false
+					}
+					all = append(all, ts...)
+				}
+				if sd := scoped(all); !sd.empty() {
+					return sd, true
+				}
+			}
+			return indexSeed{}, false
+		}
+		if !target.TextIndexed(e.Col) {
+			return indexSeed{}, false // the column's text is not in the full-text index: scan instead
 		}
 		val := strings.ToLower(strings.TrimSpace(e.Val))
 		switch e.Op {
 		case "=":
 			if len(val) < 2 || strings.ContainsAny(val, " \t/\\:.-_") {
-				return "", false
+				return indexSeed{}, false
 			}
 			if e.Col == "payload" || e.Col == "text" {
-				return val, true
+				return indexSeed{legacy: []string{val}}, true
 			}
-			return e.Col + ":" + val, true
-		case "CONTAINS":
-			if !strings.ContainsAny(val, " \t") {
-				return val, true
-			}
+			return indexSeed{legacy: []string{e.Col + ":" + val}}, true
 		case "MATCH":
 			if val != "" {
-				return val, true
+				return indexSeed{legacy: []string{val}}, true
 			}
 		}
+		// CONTAINS under the standard rules: words are not substrings ("ass" is in "password"
+		// but not among its terms), so it scans; give the column an n-gram analyzer to index it.
 	case *BinaryExpr:
 		if e.Op == "AND" {
-			l, okL := extractIndexSeed(e.Left, indexed)
-			r, okR := extractIndexSeed(e.Right, indexed)
+			l, okL := extractIndexSeed(e.Left, target)
+			r, okR := extractIndexSeed(e.Right, target)
 			if okL && okR {
-				return l + " " + r, true
+				return indexSeed{legacy: append(l.legacy, r.legacy...), terms: append(l.terms, r.terms...)}, true
 			}
 			if okL {
 				return l, true
@@ -497,7 +590,7 @@ func extractIndexSeed(ex Expr, indexed func(string) bool) (string, bool) {
 			}
 		}
 	}
-	return "", false
+	return indexSeed{}, false
 }
 
 func docField(d segment.Document, col string) (string, bool) {
@@ -598,7 +691,7 @@ func evalExpr(d segment.Document, ex Expr) bool {
 		case "LIKE":
 			return matchLike(strings.ToLower(val), strings.ToLower(e.Val))
 		case "CONTAINS":
-			return strings.Contains(strings.ToLower(val), strings.ToLower(e.Val))
+			return containsFold(val, e.Val)
 		case "MATCH":
 			lv := strings.ToLower(val)
 			terms := strings.Fields(strings.ToLower(e.Val))

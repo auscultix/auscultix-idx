@@ -43,7 +43,8 @@ type Options struct {
 	SyncPolicy           fsutil.SyncPolicy
 	AutoCompactSegments  int
 	AutoCompactDeadRatio float64
-	FullText             string // which fields to put in the full-text index (tokenizer.Select)
+	FullText             string                    // which fields to put in the full-text index (tokenizer.Select)
+	Analyzers            map[string]tokenizer.Spec // per-column tokenizing rules (column -> analyzer)
 }
 
 type BatchItem struct {
@@ -72,7 +73,7 @@ type SearchHit struct {
 }
 
 type Store struct {
-	text       tokenizer.Selection
+	text       tokenizer.Config
 	mu         sync.RWMutex
 	compactMu  sync.Mutex
 	compactWg  sync.WaitGroup
@@ -98,6 +99,10 @@ type Store struct {
 }
 
 func Open(dir string, opts Options) (*Store, error) {
+	textCfg, err := tokenizer.NewConfig(opts.FullText, opts.Analyzers)
+	if err != nil {
+		return nil, err
+	}
 	if opts.FlushThresholdDocs <= 0 {
 		opts.FlushThresholdDocs = defaultFlushDocs
 	}
@@ -114,7 +119,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	fsutil.CleanupTempEntries(segRoot)
 
 	s := &Store{
-		text:     tokenizer.Select(opts.FullText),
+		text:     textCfg,
 		dir:      dir,
 		opts:     opts,
 		lock:     lock,
@@ -686,7 +691,7 @@ func (s *Store) compactSegments(flushFirst bool) error {
 	inverted := map[string][]posting.Entry{}
 	if layout != segment.LayoutColumnar {
 		for _, d := range allDocs {
-			for tok, freq := range tokenizer.TokenizeSelected(d.Payload, d.Fields, s.text) {
+			for tok, freq := range s.text.Tokenize(d.Payload, d.Fields) {
 				inverted[tok] = append(inverted[tok], posting.Entry{DocID: d.ID, Freq: freq})
 			}
 		}
@@ -836,6 +841,36 @@ func (s *Store) Search(query string, limit int, loadPayload bool) ([]SearchHit, 
 		}
 	}
 
+	return s.hitsLocked(result, limit, loadPayload)
+}
+
+// SearchTerms returns the live documents that have every one of the given index terms, exactly
+// as stored (no query syntax, so terms may hold any bytes, e.g. "payload:" + an n-gram).
+func (s *Store) SearchTerms(terms []string, limit int, loadPayload bool) ([]SearchHit, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(terms) == 0 {
+		return nil, nil
+	}
+	var result []posting.Entry
+	for i, t := range terms {
+		entries, err := s.lookupAcrossAll(t, false)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			result = entries
+		} else {
+			result = posting.Intersect(result, entries)
+		}
+		if len(result) == 0 {
+			return nil, nil
+		}
+	}
+	return s.hitsLocked(result, limit, loadPayload)
+}
+
+func (s *Store) hitsLocked(result []posting.Entry, limit int, loadPayload bool) ([]SearchHit, error) {
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Freq != result[j].Freq {
 			return result[i].Freq > result[j].Freq
@@ -1032,7 +1067,7 @@ func (s *Store) applyPut(doc segment.Document) {
 	if doc.Key != "" {
 		s.memKeys[doc.Key] = doc.ID
 	}
-	for tok, freq := range tokenizer.TokenizeSelected(doc.Payload, doc.Fields, s.text) {
+	for tok, freq := range s.text.Tokenize(doc.Payload, doc.Fields) {
 		s.memIndex[tok] = append(s.memIndex[tok], posting.Entry{DocID: doc.ID, Freq: freq})
 	}
 }
@@ -1253,3 +1288,8 @@ func (s *Store) GetMany(ids []uint64) ([]segment.Document, error) {
 
 // TextIndexed reports whether a column's text is in the full-text index, so a term search can stand in for a scan.
 func (s *Store) TextIndexed(col string) bool { return s.text.Has(col) }
+
+// ColumnAnalyzer is the column's own tokenizing rule (nil: standard rules).
+func (s *Store) ColumnAnalyzer(col string) *tokenizer.Analyzer {
+	return s.text.PerCol[strings.ToLower(col)]
+}

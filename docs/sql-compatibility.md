@@ -73,3 +73,27 @@ Rules are rows of a table, so thousands are loaded with `INSERT` and changed wit
 - Rule columns: `id`, `target` (payload by default; or a column, a path such as `payload->>'$.http.uri'`, or an expression such as `parse(payload,'fw')->>'$.msg'`), `contains` (a literal or a JSON array of literals that must all occur), `hex` (bytes), `regex` (RE2: linear time, no look-around or back-references), `nocase`, `cond` (a SQL condition on the row, e.g. `dev = 'pump' AND len > 1000`), `enabled`. All given parts must hold. Other rule columns listed in `rule_cols` are copied to the alert.
 - Alert rows: `rule_id`, `src_id`, `end` (offset just past the match), kept source columns, rule columns. One alert per rule and row. Matchers resume after a restart; with an append-only alerts table a crash between writing alerts and saving the checkpoint repeats nothing.
 - How it scales (`pkg/match`): rules are indexed, not rows (percolator). Each rule gives its longest required literal (from `contains`/`hex`, or read out of the regular expression) to an Aho-Corasick automaton; one pass over a row finds the few rules that can match, and only those are checked in full. Rules with no usable literal (under 3 bytes) are checked on every row. Speed does not depend on the number of rules: 10,000 or 100,000 rules match about 330k rows/s (65 MB/s) of 200-byte rows on one core (`IDX_MATCHBENCH=100000 go test ./pkg/match -run TestMatchBench -v`); through SQL, writing and matching 100k rows against 10,000 rules runs at 90k rows/s (`IDX_MATCHERBENCH=100000 go test ./pkg/dsl -run TestMatcherBench -v`).
+
+## Tokenizing rules (analyzers)
+
+How a column's text is split into index terms is defined as data and chosen per column.
+
+```sql
+CREATE ANALYZER kr WITH (tokenizer='ngram', min='2', max='2', filters='lower')
+CREATE ANALYZER kv WITH (tokenizer='pattern', pattern='[\s,;=]+', filters='lower,stop,length', stopwords='the,a', min_len='2')
+CREATE TABLE frames (msg TEXT, tag TEXT) WITH (type='raw', analyzers='payload=bytes3, msg=kr, tag=kv')
+SELECT analyze('Pump-01 경보', 'word')      -- ["pump","01","경보"]
+SHOW ANALYZERS
+DROP ANALYZER kv
+```
+
+- Tokenizers: `standard` (the default rules), `word` (letters and digits), `whitespace`, `keyword` (the whole value), `pattern` (`pattern=`, `mode=split|match`; with `match` the first group, or the whole match, is the term), `ngram` (characters, `min=`/`max=`), `bytes` (bytes, `min=`/`max=`; for binary data).
+- Filters, applied in order: `lower`, `compound` (adds the parts of `a-b_c`), `stop` (`stopwords=`), `length` (`min_len=`/`max_len=`), `truncate` (`max_len=`).
+- Built in: `standard`, `word`, `whitespace`, `keyword`, `trigram`, `bigram` (characters, lowercased), `bytes3`, `bytes4` (bytes, ASCII lowercased).
+- A table keeps a copy of each analyzer it uses: redefining or dropping one later never changes how an existing table was indexed. `payload` can have an analyzer too.
+- A column with its own analyzer: `=` and `MATCH` use the index through the same rules. `CONTAINS` uses the index when the analyzer is an n-gram one (`ngram`, `bytes`, filters only `lower`) and the needle is at least as long as the n-grams; otherwise it scans. Results are always checked against the row, so the index only narrows the search.
+- Under the standard rules `CONTAINS` always scans (a substring is not a word).
+- `CONTAINS` ignores case for text; when either side is not valid UTF-8 (binary data) only ASCII letters fold and other bytes compare exactly.
+- Cost (200,000 rows of 200 bytes): with `trigram` on log-like text, `CONTAINS` 380 ms → 11 ms, writes 91k → 21k rows/s, disk 13 → 80 MB. With `bytes3` on random binary data (the worst case), 250 ms → 6 ms, 69k → 3.7k rows/s, 41 → 283 MB.
+
+Index files: segments keep the term dictionary in blocks of 128 sorted terms with shared prefixes removed (`termdict.dat`, zstd per block); only each block's first term stays in memory (`termidx.zst`), and a lookup reads one block. Posting lists of up to 4 rows are stored inside the dictionary; longer ones go in `postings.dat`. Segments written with the older whole-dictionary format (`terms.zst`) are still read.

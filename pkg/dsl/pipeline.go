@@ -613,6 +613,8 @@ func (c *Catalog) execDropObject(s *DropObjectStmt) (*Result, error) {
 		unregisterFormat(c, s.Name)
 	case "MATCHER":
 		return c.dropMatcherLocked(s.Name, s.IfExists)
+	case "ANALYZER":
+		return c.dropAnalyzerLocked(s.Name, s.IfExists)
 	case "PIPELINE":
 		pl, ok := c.pipes[s.Name]
 		if !ok {
@@ -659,6 +661,8 @@ func (c *Catalog) execShowObjects(s *ShowObjectsStmt) (*Result, error) {
 		}
 	case "MATCHERS":
 		c.showMatchers(res)
+	case "ANALYZERS":
+		c.showAnalyzers(res)
 	case "PIPELINES":
 		c.mu.RLock()
 		specs := map[string]PipelineSpec{}

@@ -458,6 +458,8 @@ func (p *parser) parseOne() (any, error) {
 				return p.parseCreatePipeline()
 			case "MATCHER":
 				return p.parseCreateMatcher()
+			case "ANALYZER":
+				return p.parseCreateAnalyzer()
 			}
 		}
 		return p.parseCreateTable()
@@ -465,14 +467,14 @@ func (p *parser) parseOne() (any, error) {
 		return p.parseAlterTable()
 	case "DROP":
 		if p.pos+1 < len(p.toks) {
-			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMAT" || k == "PIPELINE" || k == "MATCHER" {
+			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMAT" || k == "PIPELINE" || k == "MATCHER" || k == "ANALYZER" {
 				return p.parseDropObject()
 			}
 		}
 		return p.parseDropTable()
 	case "SHOW":
 		if p.pos+1 < len(p.toks) {
-			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMATS" || k == "PIPELINES" || k == "MATCHERS" {
+			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMATS" || k == "PIPELINES" || k == "MATCHERS" || k == "ANALYZERS" {
 				p.next()
 				p.next()
 				return &ShowObjectsStmt{Kind: k}, nil
@@ -721,7 +723,7 @@ func applyTableOption(st *CreateTableStmt, key, val string) error {
 	switch k {
 	case "type", "purpose":
 		st.Options["type"] = v
-	case "fulltext", "time", "parse":
+	case "fulltext", "time", "parse", "analyzers":
 	case "mode":
 		switch v {
 		case "mutable", "rw", "read_write":

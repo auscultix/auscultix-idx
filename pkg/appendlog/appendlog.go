@@ -34,6 +34,7 @@ type Options struct {
 	Layout             segment.Layout
 	SyncPolicy         fsutil.SyncPolicy
 	FullText           string
+	Analyzers          map[string]tokenizer.Spec // per-column tokenizing rules
 }
 
 type ChainLink struct {
@@ -50,7 +51,7 @@ type RecordInput struct {
 }
 
 type Log struct {
-	text tokenizer.Selection
+	text tokenizer.Config
 	// group commit: writeGen counts WAL writes (under mu); syncedGen is the last one made durable (under syncMu)
 	syncMu    sync.Mutex
 	writeGen  uint64
@@ -81,6 +82,10 @@ type Log struct {
 }
 
 func Open(dir string, opts Options) (*Log, error) {
+	textCfg, err := tokenizer.NewConfig(opts.FullText, opts.Analyzers)
+	if err != nil {
+		return nil, err
+	}
 	if opts.PartThresholdDocs <= 0 {
 		opts.PartThresholdDocs = defaultPartDocs
 	}
@@ -97,7 +102,7 @@ func Open(dir string, opts Options) (*Log, error) {
 	fsutil.CleanupTempEntries(partsRoot)
 
 	l := &Log{
-		text:     tokenizer.Select(opts.FullText),
+		text:     textCfg,
 		dir:      dir,
 		opts:     opts,
 		lock:     lock,
@@ -626,6 +631,54 @@ func (l *Log) Search(query string, limit int, loadPayload bool) ([]store.SearchH
 		}
 	}
 
+	return l.hitsLocked(result, limit, loadPayload)
+}
+
+func (l *Log) lookupTermLocked(tok string) ([]posting.Entry, error) {
+	var entries []posting.Entry
+	if list, ok := l.frozenIdx[tok]; ok {
+		entries = posting.Union(entries, list)
+	}
+	if list, ok := l.memIndex[tok]; ok {
+		entries = posting.Union(entries, list)
+	}
+	for _, p := range l.parts {
+		pe, err := p.LookupTerm(tok)
+		if err != nil {
+			return nil, err
+		}
+		entries = posting.Union(entries, pe)
+	}
+	return entries, nil
+}
+
+// SearchTerms returns the records that have every one of the given index terms, exactly as
+// stored (no query syntax, so terms may hold any bytes).
+func (l *Log) SearchTerms(terms []string, limit int, loadPayload bool) ([]store.SearchHit, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if len(terms) == 0 {
+		return nil, nil
+	}
+	var result []posting.Entry
+	for i, t := range terms {
+		entries, err := l.lookupTermLocked(t)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			result = entries
+		} else {
+			result = posting.Intersect(result, entries)
+		}
+		if len(result) == 0 {
+			return nil, nil
+		}
+	}
+	return l.hitsLocked(result, limit, loadPayload)
+}
+
+func (l *Log) hitsLocked(result []posting.Entry, limit int, loadPayload bool) ([]store.SearchHit, error) {
 	sort.Slice(result, func(i, j int) bool {
 		if result[i].Freq != result[j].Freq {
 			return result[i].Freq > result[j].Freq
@@ -748,7 +801,7 @@ func (l *Log) applyAppend(doc segment.Document) {
 	for k, v := range doc.Fields {
 		l.memBytes += int64(len(k) + len(v))
 	}
-	for tok, freq := range tokenizer.TokenizeSelected(doc.Payload, doc.Fields, l.text) {
+	for tok, freq := range l.text.Tokenize(doc.Payload, doc.Fields) {
 		l.memIndex[tok] = append(l.memIndex[tok], posting.Entry{DocID: doc.ID, Freq: freq})
 	}
 }
@@ -822,7 +875,12 @@ func hashPartDir(partDir, prevHash string) (string, error) {
 
 	files := []string{"meta.json", "docidx.zst"}
 	if meta.Layout != segment.LayoutColumnar {
-		files = append(files, "bloom.bin", "terms.zst", "postings.dat", "docs.zst")
+		files = append(files, "bloom.bin", "postings.dat", "docs.zst")
+		if _, err := os.Stat(filepath.Join(partDir, "termidx.zst")); err == nil {
+			files = append(files, "termidx.zst", "termdict.dat")
+		} else {
+			files = append(files, "terms.zst")
+		}
 	}
 	if meta.Layout != segment.LayoutRow {
 		files = append(files, "colmeta.json", "columns.zst")
@@ -906,3 +964,8 @@ func (l *Log) GetMany(ids []uint64) ([]segment.Document, error) {
 
 // TextIndexed reports whether a column's text is in the full-text index.
 func (l *Log) TextIndexed(col string) bool { return l.text.Has(col) }
+
+// ColumnAnalyzer is the column's own tokenizing rule (nil: standard rules).
+func (l *Log) ColumnAnalyzer(col string) *tokenizer.Analyzer {
+	return l.text.PerCol[strings.ToLower(col)]
+}
