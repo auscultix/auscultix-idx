@@ -329,3 +329,28 @@ func TestDescRawAndLimits(t *testing.T) {
 	_ = filepath.Join
 	_ = time.Now
 }
+
+func TestSegmentsRollByRawSize(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(dir, Options{FrameBytes: 1 << 10, SegmentRaw: 8 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	w.Conn(ConnEvent{ID: 1, Ev: "open"})
+	same := make([]byte, 500) // compresses very well: the stored size alone would never roll
+	for i := 0; i < 200; i++ {
+		w.Append([]Raw{{Conn: 1, T: int64(i), Data: same}})
+	}
+	w.Flush(true)
+	segs, _ := listSegments(dir)
+	if len(segs) < 8 {
+		t.Fatalf("%d segments for 100 KB of raw data", len(segs))
+	}
+	if _, err := w.Prune(20<<10, 1<<62); err != nil {
+		t.Fatal(err)
+	}
+	if b := w.RawBytes(); b > 30<<10 || b < 10<<10 {
+		t.Fatalf("raw bytes kept %d", b)
+	}
+}

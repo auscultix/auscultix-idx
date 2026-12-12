@@ -18,7 +18,7 @@ const opStream byte = 7
 
 type streamReq struct {
 	Dir  string `json:"dir"`
-	What string `json:"what"` // rows, names, raw, conns, meta, last, checkpoint, floor
+	What string `json:"what"` // rows, names, raw, conns, meta, last, checkpoint, floor, close
 
 	// rows, names
 	Desc     bool     `json:"desc,omitempty"`
@@ -141,6 +141,19 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 	var q streamReq
 	if err := json.Unmarshal(payload, &q); err != nil {
 		return nil, errors.New("invalid stream request")
+	}
+	if q.What == "close" { // the folder is about to be deleted: let go of it
+		abs, err := filepath.Abs(q.Dir)
+		if err != nil {
+			return nil, err
+		}
+		readers.mu.Lock()
+		if r := readers.m[abs]; r != nil {
+			r.Close()
+			delete(readers.m, abs)
+		}
+		readers.mu.Unlock()
+		return map[string]any{}, nil
 	}
 	rd, err := c.streamReader(q.Dir)
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 // Options of a writer. Zero values take the defaults.
 type Options struct {
 	SegmentBytes int64         // a raw file is closed after this many stored bytes (64 MiB)
+	SegmentRaw   int64         // or after this many raw bytes before compression (256 MiB); old data is deleted a file at a time
 	FrameBytes   int           // raw bytes gathered into one frame (1 MiB)
 	SyncEvery    time.Duration // longest time between fsyncs of the raw file (500 ms)
 	JoinParts    int           // this many parts of one size are joined into one (16)
@@ -28,6 +29,9 @@ type Options struct {
 func (o *Options) fill() {
 	if o.SegmentBytes <= 0 {
 		o.SegmentBytes = 64 << 20
+	}
+	if o.SegmentRaw <= 0 {
+		o.SegmentRaw = 256 << 20
 	}
 	if o.FrameBytes <= 0 {
 		o.FrameBytes = 1 << 20
@@ -295,7 +299,7 @@ func (w *Writer) writeFrame() error {
 	h.CRC = crc32.Checksum(out[frameHeader:], crcTable)
 	putHead(out, h)
 	s := w.active()
-	if s == nil || (s.end > 0 && s.end+int64(len(out)) > w.opt.SegmentBytes) {
+	if s == nil || (s.end > 0 && (s.end+int64(len(out)) > w.opt.SegmentBytes || s.rawBytes()+int64(h.RawLen) > w.opt.SegmentRaw)) {
 		if err := w.roll(h.First); err != nil {
 			return err
 		}
