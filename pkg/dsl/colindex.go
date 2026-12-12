@@ -201,6 +201,44 @@ func (ix *colIndex) lookupEq(v string, out map[uint64]struct{}) bool {
 	return true
 }
 
+// lookupEqCap is lookupEq that gives up once more than limit rows are found: ok is false then
+// (or when the index could not be read). Used to pick the most selective of several equalities.
+func (ix *colIndex) lookupEqCap(v string, limit int, out map[uint64]struct{}) bool {
+	over := false
+	scan := func(p []byte) bool {
+		err := ix.t.Ascend(p, func(k, _ []byte) bool {
+			if !bytes.HasPrefix(k, p) || len(k) < 8 {
+				return false
+			}
+			ix.keep(binary.BigEndian.Uint64(k[len(k)-8:]), out)
+			if len(out) > limit {
+				over = true
+				return false
+			}
+			return true
+		})
+		return err == nil && !over
+	}
+	if f, ok := parseNum(v); ok {
+		if !scan(append(ix.numPrefix(), sortableFloat(f)...)) {
+			return false
+		}
+	}
+	if !scan(append(append(ix.txtPrefix(), escText(v)...), 0, 0)) {
+		return false
+	}
+	for id, raw := range ix.add {
+		if strings.EqualFold(raw, v) {
+			out[id] = struct{}{}
+		} else if f, ok := parseNum(v); ok {
+			if g, ok2 := parseNum(raw); ok2 && g == f {
+				out[id] = struct{}{}
+			}
+		}
+	}
+	return len(out) <= limit
+}
+
 // bound is one end of a range. A missing end is unbounded.
 type bound struct {
 	set bool

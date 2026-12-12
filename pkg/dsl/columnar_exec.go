@@ -314,7 +314,7 @@ func tryAggregateColumnar(target Target, s *SelectStmt, colTypes ...map[string]s
 			return false
 		})
 	}
-	if s.Limit > 0 && len(rows) > s.Limit {
+	if s.Limit >= 0 && len(rows) > s.Limit {
 		rows = rows[:s.Limit]
 	}
 	return rows, true

@@ -65,6 +65,8 @@ Statements the narrow grammar above does not read run on a general executor with
 - **BLOB as text:** the engine has no byte type. A value written as `\u2063blob:` followed by base64 (`BlobTextPrefix`) counts as a BLOB: `length()` gives its byte length and `typeof()` gives `blob`.
 - **`sqlite_sequence`:** lists the last number each AUTOINCREMENT table handed out. `INSERT INTO sqlite_sequence(name, seq)` and `UPDATE sqlite_sequence SET seq = n WHERE name = t` raise it (never lower it), so a copy from SQLite does not hand out numbers of deleted rows again.
 - **Real numbers in JSON:** a whole REAL value is written `2.0`, so clients read it back as a real number.
+- **Reading only the rows needed:** a table in a join (or a single table) whose `=` conditions compare indexed TEXT or INTEGER columns with constants, parameters or earlier tables is read through those indexes, a value at a time, instead of whole (`JOIN vulnerability v ON v.id = ap.vuln_id` looks up each `vuln_id`); a value of another type (REAL) reads the whole table instead. A `LIMIT` without `ORDER BY`, `DISTINCT`, `GROUP BY` or aggregates reads rows in row order and stops when it has enough; `LIMIT 0` reads none.
+- **Missing columns:** a table with declared columns only (a plain or `record` table, not filled by a pipeline) reports `no such column` for a name it does not have, as SQLite does, also with `LIMIT 0` (how clients check whether a column exists). Other tables read a missing name as NULL.
 - **Join results** are keyed by plain column names (`cve`, not `a.cve`), as SQLite names them; a repeated name gets a suffix (`name:1`). `Result.Columns` lists the names in order.
 - **Not yet:** window functions (`OVER (...)`), `FILTER`, `WITH` (common table expressions), `RETURNING`, subqueries inside `ON CONFLICT DO UPDATE`, and the `sqlite_sequence` table. A column named `key`, `payload` or `doc_id` clashes with the engine's own fields.
 
@@ -181,7 +183,7 @@ CREATE TABLE findings (..., component_id INTEGER,
 
 ## Indexes over several columns, unique indexes
 
-- `CREATE INDEX ix ON t(a, b)` indexes `a`; rows are always checked against the whole condition, so the index narrows the search.
+- `CREATE INDEX ix ON t(a, b)` gives `a` and `b` an index each (an index made before only on `a` gets `b` when the statement runs again); rows are always checked against the whole condition, so the indexes narrow the search. Of several `=` conditions on indexed columns, one that gives at most 2048 rows is read alone and the others are checked on its rows, so `eco = 'npm' AND name = 'x'` does not read every npm row.
 - `CREATE UNIQUE INDEX ux ON t(a, b)` adds a UNIQUE constraint over the columns after checking the rows already there (duplicates: refused). It is kept in the catalog like a table's `UNIQUE (a, b)`.
 
 ## Talking over standard input/output

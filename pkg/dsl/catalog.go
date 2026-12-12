@@ -66,18 +66,19 @@ func (mt *managedTable) pseudo(col string) string {
 }
 
 type managedTable struct {
-	readOnly  bool // the catalog was opened read-only: the index file is read, never written
-	spec      TableSpec
-	target    Target
-	close     func() error
-	idxMu     sync.RWMutex
-	colTypes  map[string]string
-	fieldIdx  map[string]*colIndex
-	uniqueIdx map[string]*uniqueIndex
-	idxTree   *btree.Tree
-	dir       string // table folder, for the index snapshot
-	notifyMu  sync.Mutex
-	notify    chan struct{} // closed when rows are written (see changed)
+	readOnly      bool // the catalog was opened read-only: the index file is read, never written
+	fedByPipeline bool // a pipeline writes parsed fields into this table (set by pipeline start)
+	spec          TableSpec
+	target        Target
+	close         func() error
+	idxMu         sync.RWMutex
+	colTypes      map[string]string
+	fieldIdx      map[string]*colIndex
+	uniqueIdx     map[string]*uniqueIndex
+	idxTree       *btree.Tree
+	dir           string // table folder, for the index snapshot
+	notifyMu      sync.Mutex
+	notify        chan struct{} // closed when rows are written (see changed)
 }
 
 // Catalog manages multiple named tables, each backed by its own DDL-selected
@@ -449,9 +450,13 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 			res, execErr = c.execBackup(s)
 		case *SelectStmt:
 			if s.gen != nil && c.preferGeneral(s) {
-				if gres, gerr := c.execGenSelect(&GenSelectStmt{sel: s.gen}, tx); gerr == nil {
+				gres, gerr := c.execGenSelect(&GenSelectStmt{sel: s.gen}, tx)
+				if gerr == nil {
 					res = gres
 					break
+				}
+				if c.missingColumn(s, gerr) {
+					return nil, gerr // as SQLite: a column the table does not have
 				} // engine-only columns (payload, parsed fields): the fast path knows them
 			}
 			if err := c.resolveSubqueries(s.Where, tx); err != nil {
@@ -1842,4 +1847,28 @@ func stripLeadingComments(s string) string {
 
 func isIdentByte(b byte) bool {
 	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+// missingColumn: err reports a column that s's table neither declares nor has as an engine
+// field (key, payload, doc_id, a JSON path or expression, fields parsed from the payload).
+func (c *Catalog) missingColumn(s *SelectStmt, err error) bool {
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "no such column: ") || len(s.Joins) > 0 || s.Join != nil {
+		return false
+	}
+	col := strings.ToLower(strings.TrimPrefix(msg, "no such column: "))
+	if i := strings.LastIndexByte(col, '.'); i >= 0 {
+		col = col[i+1:]
+	}
+	switch col {
+	case "key", "payload", "doc_id", "":
+		return false
+	}
+	if isVirtualCol(col) || strings.ContainsAny(col, "-> \"'") {
+		return false
+	}
+	c.mu.RLock()
+	mt, ok := c.tables[strings.ToLower(s.Table)]
+	c.mu.RUnlock()
+	return ok && plainColumns(mt)
 }

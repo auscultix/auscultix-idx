@@ -231,6 +231,7 @@ func (c *Catalog) startPipelineLocked(spec PipelineSpec) error {
 	if err != nil {
 		return fmt.Errorf("pipeline %s: %w", spec.Name, err)
 	}
+	dst.fedByPipeline = true // its rows carry parsed fields beyond the declared columns
 	ckpt := c.readCheckpoint(spec.Name)
 	if dst.target.IsAppendOnly() { // the newest target row says how far a crashed run got
 		if last := targetDurable(dst.target); last > 0 {

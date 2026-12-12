@@ -146,6 +146,17 @@ func (tx *TxState) stageForLocked(mt *managedTable) *tableStage {
 	return st
 }
 
+// hasStaged: the open transaction has written rows of table not yet committed.
+func (tx *TxState) hasStaged(table string) bool {
+	if tx == nil || !tx.IsActive() {
+		return false
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	st := tx.staged[strings.ToLower(table)]
+	return st != nil && (len(st.deletes) > 0 || len(st.puts) > 0)
+}
+
 func (tx *TxState) overlayDocs(table string, docs []segment.Document, filter Expr) []segment.Document {
 	if tx == nil || !tx.IsActive() {
 		return docs
@@ -720,24 +731,34 @@ func (c *Catalog) execCreateIndex(s *CreateIndexStmt) (*Result, error) {
 		c.mu.Unlock()
 		return c.execCreateUniqueIndex(mt, s)
 	}
-	// More than one column: the first is indexed; rows are always checked against the
-	// whole condition, so the index only narrows the search.
-	col := strings.ToLower(s.Column)
-	if len(s.Columns) > 1 {
-		s.IfNotExists = true
+	// More than one column: each column gets an index of its own (a lookup on several of them
+	// takes the rows all their indexes allow); rows are always checked against the whole
+	// condition, so the indexes only narrow the search.
+	cols := s.Columns
+	if len(cols) == 0 {
+		cols = []string{s.Column}
 	}
-	for _, ex := range mt.spec.Indexes {
-		if ex == col {
-			c.mu.Unlock()
-			if s.IfNotExists {
-				return &Result{Command: "CREATE INDEX", Affected: 0}, nil
-			}
-			return nil, fmt.Errorf("index on %s(%s) already exists", s.Table, col)
+	var add []string
+	for _, col := range cols {
+		col = strings.ToLower(col)
+		have := false
+		for _, ex := range append(mt.spec.Indexes, add...) {
+			have = have || ex == col
+		}
+		if !have {
+			add = append(add, col)
 		}
 	}
-	mt.spec.Indexes = append(mt.spec.Indexes, col)
+	if len(add) == 0 {
+		c.mu.Unlock()
+		if s.IfNotExists || len(cols) > 1 {
+			return &Result{Command: "CREATE INDEX", Affected: 0}, nil
+		}
+		return nil, fmt.Errorf("index on %s(%s) already exists", s.Table, strings.ToLower(cols[0]))
+	}
+	mt.spec.Indexes = append(mt.spec.Indexes, add...)
 	if err := c.persistLocked(); err != nil {
-		mt.spec.Indexes = mt.spec.Indexes[:len(mt.spec.Indexes)-1]
+		mt.spec.Indexes = mt.spec.Indexes[:len(mt.spec.Indexes)-len(add)]
 		c.mu.Unlock()
 		return nil, err
 	}
@@ -1339,6 +1360,9 @@ func (c *Catalog) execSelectTable(mt *managedTable, s *SelectStmt) (*Result, err
 }
 
 func (c *Catalog) execSelectTableTx(mt *managedTable, s *SelectStmt, tx *TxState) (*Result, error) {
+	if err := checkSelectColumns(mt, s); err != nil {
+		return nil, err
+	}
 	hasStage := false
 	if tx != nil && tx.IsActive() {
 		tx.mu.Lock()
@@ -1376,10 +1400,85 @@ func (c *Catalog) execSelectTableTx(mt *managedTable, s *SelectStmt, tx *TxState
 		}
 		return projectAndShapeSelect(matched, s, colTypes), nil
 	}
+	if n, ok := selectScanLimit(s); ok && !mt.target.IsAppendOnly() {
+		// LIMIT without ORDER BY: read rows in order until enough of them match
+		matched, err := scanLimit(mt.target, s.Where, n)
+		if err != nil {
+			return nil, err
+		}
+		return projectAndShapeSelect(matched, s, colTypes), nil
+	}
 	if mt.pseudo("key") == "" {
 		return execSelectWithTypes(declaredKey{mt.target}, s, colTypes)
 	}
 	return execSelectWithTypes(mt.target, s, colTypes)
+}
+
+// selectScanLimit: the rows s needs are the first n matching rows in row order (a LIMIT with
+// no ORDER BY, DISTINCT, GROUP BY or aggregate).
+func selectScanLimit(s *SelectStmt) (int, bool) {
+	if s.Limit < 0 || len(s.OrderBy) > 0 || len(s.GroupBy) > 0 || s.Distinct {
+		return 0, false
+	}
+	for _, it := range s.Items {
+		if it.Func != "" {
+			return 0, false
+		}
+	}
+	return s.Limit + s.Offset, true
+}
+
+// scanLimit reads live rows in row-number order until n of them satisfy where (nil: any), so
+// that a LIMIT does not read the whole table. Returns them in row order.
+func scanLimit(target Target, where Expr, n int) ([]segment.Document, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	segs, mem := target.SegmentsSnapshot()
+	defer func() {
+		for _, sg := range segs {
+			sg.Release()
+		}
+	}()
+	var matched []segment.Document
+	keep := func(docs []segment.Document) {
+		for _, d := range docs {
+			if where == nil || evalExpr(d, where) {
+				matched = append(matched, d)
+			}
+		}
+	}
+	if len(mem) > 0 {
+		ids := make([]uint64, len(mem))
+		for i, d := range mem {
+			ids[i] = d.ID
+		}
+		live, err := target.GetMany(ids) // the in-memory copy may include deleted rows
+		if err != nil {
+			return nil, err
+		}
+		keep(live)
+	}
+	sort.Slice(segs, func(i, j int) bool { return segs[i].MinDocID < segs[j].MinDocID })
+	for _, sg := range segs {
+		if len(matched) >= n {
+			sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+			matched = matched[:n]
+			if sg.MinDocID > matched[n-1].ID {
+				break // this and later segments hold only later rows
+			}
+		}
+		live, err := sg.AllLiveDocs()
+		if err != nil {
+			return nil, err
+		}
+		keep(live)
+	}
+	sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+	if len(matched) > n {
+		matched = matched[:n]
+	}
+	return matched, nil
 }
 
 func projectAndShapeSelect(matched []segment.Document, s *SelectStmt, colTypes map[string]string) *Result {
@@ -1404,7 +1503,7 @@ func projectAndShapeSelect(matched []segment.Document, s *SelectStmt, colTypes m
 				matched = matched[s.Offset:]
 			}
 		}
-		if s.Limit > 0 && len(matched) > s.Limit {
+		if s.Limit >= 0 && len(matched) > s.Limit {
 			matched = matched[:s.Limit]
 		}
 		rows = make([]map[string]any, 0, len(matched))
@@ -1417,4 +1516,63 @@ func projectAndShapeSelect(matched []segment.Document, s *SelectStmt, colTypes m
 		Count:   len(rows),
 		Rows:    rows,
 	}
+}
+
+// checkSelectColumns reports a column the table does not have, as SQLite does, for tables that
+// hold only their declared columns (plainColumns). Others keep reading any name (as NULL when
+// absent); the engine's own key, payload, doc_id, JSON paths and expressions are always allowed.
+func checkSelectColumns(mt *managedTable, s *SelectStmt) error {
+	if !plainColumns(mt) {
+		return nil
+	}
+	have := make(map[string]bool, len(mt.spec.Columns))
+	for _, cd := range mt.spec.Columns {
+		have[strings.ToLower(cd.Name)] = true
+	}
+	alias := map[string]bool{}
+	for _, it := range s.Items {
+		if it.Alias != "" {
+			alias[strings.ToLower(it.Alias)] = true
+		}
+	}
+	check := func(c string) error {
+		c = strings.ToLower(c)
+		if i := strings.LastIndexByte(c, '.'); i >= 0 && !strings.Contains(c, "->") {
+			c = c[i+1:]
+		}
+		switch c {
+		case "", "*", "key", "payload", "doc_id":
+			return nil
+		}
+		if have[c] || alias[c] || isVirtualCol(c) || strings.ContainsAny(c, "-> \"'(") {
+			return nil
+		}
+		return fmt.Errorf("no such column: %s", c)
+	}
+	for _, it := range s.Items {
+		if it.Expr == nil {
+			if err := check(it.Col); err != nil {
+				return err
+			}
+		}
+	}
+	need := map[string]bool{}
+	if collectWhereCols(s.Where, need) {
+		for c := range need {
+			if err := check(c); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// plainColumns: a table that holds only its declared columns: a plain or record table, mutable,
+// declared with columns, whose payload is not parsed into fields. Document, log and other typed
+// tables, and those a pipeline fills, may hold fields of their own.
+func plainColumns(mt *managedTable) bool {
+	if len(mt.spec.Columns) == 0 || mt.spec.Parse != "" || mt.spec.Mode == "append_only" || mt.fedByPipeline {
+		return false
+	}
+	return mt.spec.Type == "" || mt.spec.Type == "record"
 }

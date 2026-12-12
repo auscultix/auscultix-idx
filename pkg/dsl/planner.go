@@ -91,6 +91,11 @@ func (mt *managedTable) planIDs(ex Expr) (map[uint64]struct{}, bool) {
 		out := map[uint64]struct{}{}
 		return out, ix.lookupRange(bound{true, e.Low, true}, bound{true, e.High, true}, out)
 	case *BinaryExpr:
+		if e.Op == "AND" {
+			if set, ok := mt.selectiveEq(e); ok {
+				return set, true
+			}
+		}
 		l, okL := mt.planIDs(e.Left)
 		if e.Op == "AND" {
 			r, okR := mt.planIDs(e.Right)
@@ -125,6 +130,51 @@ func (mt *managedTable) planIDs(ex Expr) (map[uint64]struct{}, bool) {
 		return l, true
 	}
 	return nil, false
+}
+
+// selectiveEqLimit is how many rows an equality may give to be used alone (selectiveEq).
+const selectiveEqLimit = 2048
+
+// selectiveEq: of the indexed equalities ANDed in e, one that gives few rows (at most
+// selectiveEqLimit), read alone: a superset of e's rows (the others are checked on each row).
+// It spares reading a large equality's rows (ecosystem = 'npm') only to intersect them with a
+// small one (name = 'x'). ok=false when there are fewer than two such equalities or all are large.
+// The caller holds mt.idxMu (read).
+func (mt *managedTable) selectiveEq(e *BinaryExpr) (map[uint64]struct{}, bool) {
+	var eqs []*CompareExpr
+	var walk func(Expr)
+	walk = func(x Expr) {
+		switch t := x.(type) {
+		case *BinaryExpr:
+			if t.Op == "AND" {
+				walk(t.Left)
+				walk(t.Right)
+			}
+		case *CompareExpr:
+			if t.Op == "=" && t.ValCol == "" && mt.fieldIdx[strings.ToLower(t.Col)] != nil {
+				eqs = append(eqs, t)
+			}
+		}
+	}
+	walk(e)
+	if len(eqs) < 2 {
+		return nil, false
+	}
+	var best map[uint64]struct{}
+	for _, q := range eqs {
+		limit := selectiveEqLimit
+		if best != nil {
+			limit = len(best) - 1 // only a smaller set helps
+		}
+		if limit < 0 {
+			break
+		}
+		out := map[uint64]struct{}{}
+		if mt.fieldIdx[strings.ToLower(q.Col)].lookupEqCap(q.Val, limit, out) {
+			best = out
+		}
+	}
+	return best, best != nil
 }
 
 // indexedCandidates fetches the rows the indexes allow for where. ok=false means no index applies.

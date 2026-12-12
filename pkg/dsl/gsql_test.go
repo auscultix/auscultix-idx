@@ -1,6 +1,7 @@
 package dsl
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"reflect"
@@ -357,4 +358,119 @@ func TestInsertWithoutColumns(t *testing.T) {
 	if _, err := cat.Exec(`INSERT INTO v VALUES ('c','z')`); err == nil {
 		t.Fatal("too few values accepted")
 	}
+}
+
+// A join or WHERE that compares indexed columns with = reads only the rows it can match, and
+// gives the same rows as reading the whole tables.
+func TestJoinThroughIndexes(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE v (id TEXT PRIMARY KEY, s TEXT NOT NULL DEFAULT '', score REAL)`)
+	mustExec(t, cat, `CREATE TABLE ap (id INTEGER PRIMARY KEY AUTOINCREMENT, vuln_id TEXT NOT NULL, eco TEXT NOT NULL, name TEXT NOT NULL)`)
+	mustExec(t, cat, `CREATE TABLE kev (cve_id TEXT PRIMARY KEY)`)
+	mustExec(t, cat, `CREATE TABLE n (k INTEGER PRIMARY KEY, label TEXT)`)
+	mustExec(t, cat, `CREATE INDEX ix_ap ON ap(eco, name)`)
+	mustExec(t, cat, `INSERT INTO v VALUES ('C1','one',9.5),('C2','two',NULL),('C3','three',1)`)
+	mustExec(t, cat, `INSERT INTO ap(vuln_id,eco,name) VALUES ('C1','npm','a'),('C2','npm','a'),('C3','npm','b'),('C9','npm','a'),('C3','pypi','a')`)
+	mustExec(t, cat, `INSERT INTO kev VALUES ('C2')`)
+	mustExec(t, cat, `INSERT INTO n VALUES (1,'x'),(3,'z')`)
+	if got := cat.tables["ap"].spec.Indexes; len(got) != 2 {
+		t.Fatalf("composite index columns %v", got)
+	}
+	expectRows(t, cat, `SELECT v.id, v.s, CASE WHEN k.cve_id IS NOT NULL THEN 1 ELSE 0 END FROM ap
+		JOIN v ON v.id = ap.vuln_id LEFT JOIN kev k ON k.cve_id = v.id
+		WHERE ap.eco = ? AND ap.name = ? ORDER BY v.id`, []any{"npm", "a"}, nil,
+		[][]any{{"C1", "one", int64(0)}, {"C2", "two", int64(1)}})
+	expectRows(t, cat, `SELECT count(*) FROM ap LEFT JOIN v ON v.id = ap.vuln_id WHERE ap.eco = 'npm' AND v.id IS NULL`, nil, nil, [][]any{{int64(1)}})
+	// an INTEGER key probed with a number, a text and a REAL (read whole)
+	expectRows(t, cat, `SELECT label FROM ap JOIN n ON n.k = ap.id WHERE ap.vuln_id = 'C3' ORDER BY label`, nil, nil, [][]any{{"z"}})
+	expectRows(t, cat, `SELECT label FROM n WHERE k = '3'`, nil, nil, [][]any{{"z"}})
+	expectRows(t, cat, `SELECT label FROM ap JOIN n ON n.k = ap.id * 1.0 WHERE ap.vuln_id = 'C3' ORDER BY label`, nil, nil, [][]any{{"z"}})
+	expectRows(t, cat, `SELECT count(*) FROM ap WHERE ap.eco = 'npm' AND ap.name = 'zz'`, nil, nil, [][]any{{int64(0)}})
+	// rows written earlier in the open transaction are seen
+	tx := cat.NewTxState()
+	if _, err := cat.ExecAllCtxParamsTx(context.Background(), `BEGIN; INSERT INTO kev VALUES ('C1')`, nil, tx); err != nil {
+		t.Fatal(err)
+	}
+	res, err := cat.ExecAllCtxParamsTx(context.Background(), `SELECT count(*) AS c FROM ap JOIN kev ON kev.cve_id = ap.vuln_id WHERE ap.eco = 'npm'`, nil, tx)
+	if err != nil || fmt.Sprint(res[len(res)-1].Rows[0]["c"]) != "2" {
+		t.Fatalf("in transaction: %v %v", res, err)
+	}
+	if _, err := cat.ExecAllCtxParamsTx(context.Background(), `ROLLBACK`, nil, tx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// LIMIT 0 reads no rows but still reports a missing column (how SQLite clients check for one).
+func TestLimitZero(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE v (id TEXT PRIMARY KEY, cwe_json TEXT)`)
+	mustExec(t, cat, `INSERT INTO v VALUES ('a','[]'),('b',NULL)`)
+	expectRows(t, cat, `SELECT cwe_json FROM v LIMIT 0`, nil, []string{"cwe_json"}, nil)
+	expectRows(t, cat, `SELECT id, upper(cwe_json) FROM v WHERE id > 'a' LIMIT 0`, nil, nil, nil)
+	for _, q := range []string{`SELECT nosuch FROM v LIMIT 0`, `SELECT id FROM v WHERE nosuch = 1 LIMIT 0`, `SELECT nosuch FROM v`} {
+		if _, err := cat.Exec(q); err == nil {
+			t.Fatalf("%s: no error", q)
+		}
+	}
+	expectRows(t, cat, `SELECT count(*) FROM v LIMIT 0`, nil, nil, nil)
+}
+
+// A LIMIT without ORDER BY reads rows in order and stops once it has enough, across segments,
+// deleted and changed rows.
+func TestLimitScan(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE s (id INTEGER PRIMARY KEY, g INTEGER, note TEXT)`)
+	for b := 0; b < 4; b++ {
+		var vals []string
+		for i := 0; i < 50; i++ {
+			n := b*50 + i + 1
+			vals = append(vals, fmt.Sprintf("(%d,%d,'n%d')", n, n%3, n))
+		}
+		mustExec(t, cat, `INSERT INTO s VALUES `+strings.Join(vals, ","))
+		if b < 3 {
+			mustExec(t, cat, `COMPACT s`)
+		}
+	}
+	mustExec(t, cat, `DELETE FROM s WHERE id IN (2, 3, 60)`)
+	mustExec(t, cat, `UPDATE s SET note = 'changed' WHERE id = 4`)
+	for _, c := range []struct {
+		q          string
+		off, limit int
+	}{
+		{`SELECT id, note FROM s`, 0, 4},
+		{`SELECT id FROM s WHERE g = 0`, 2, 5},
+		{`SELECT id FROM s WHERE id > 55`, 0, 3},
+		{`SELECT id FROM s WHERE g = 7`, 0, 3},
+		{`SELECT id FROM s`, 0, 0},
+		{`SELECT id, upper(note) AS u FROM s`, 1, 3}, // the general executor
+	} {
+		// the rows a whole read gives, in the same order (row order, not id order: a changed row
+		// is written again), cut to the LIMIT
+		all := mustExec(t, cat, c.q).Rows
+		want := all[min(c.off, len(all)):min(c.off+c.limit, len(all))]
+		got := mustExec(t, cat, fmt.Sprintf("%s LIMIT %d OFFSET %d", c.q, c.limit, c.off)).Rows
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("%s:\n got  %v\n want %v", c.q, got, want)
+		}
+	}
+}
+
+// Of several = conditions, the one with few rows is read alone (the others checked on each
+// row), and the result is the same as reading both.
+func TestSelectiveEquality(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `CREATE TABLE ap (id INTEGER PRIMARY KEY AUTOINCREMENT, eco TEXT NOT NULL, name TEXT NOT NULL)`)
+	mustExec(t, cat, `CREATE INDEX ix_ap ON ap(eco, name)`)
+	for b := 0; b < 3; b++ {
+		var vals []string
+		for i := 0; i < 1500; i++ {
+			vals = append(vals, fmt.Sprintf("('npm','p%d')", (b*1500+i)%700))
+		}
+		mustExec(t, cat, `INSERT INTO ap(eco,name) VALUES `+strings.Join(vals, ","))
+	}
+	mustExec(t, cat, `INSERT INTO ap(eco,name) VALUES ('pypi','p5'),('PyPI','p5')`)
+	expectRows(t, cat, `SELECT count(*) FROM ap WHERE eco = 'npm' AND name = 'p5'`, nil, nil, [][]any{{int64(7)}})
+	expectRows(t, cat, `SELECT count(*) FROM ap WHERE name = 'p5' AND eco = 'pypi'`, nil, nil, [][]any{{int64(1)}})
+	expectRows(t, cat, `SELECT count(*) FROM ap WHERE eco = 'npm' AND name = 'none'`, nil, nil, [][]any{{int64(0)}})
+	expectRows(t, cat, `SELECT count(*) FROM ap WHERE eco = 'npm' AND name = 'p5' AND id > 1500`, nil, nil, [][]any{{int64(4)}})
 }

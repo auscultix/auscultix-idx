@@ -42,6 +42,74 @@ type gtable struct {
 	rows [][]gval
 	ids  []uint64
 	hash map[int]map[string][]int32
+	lazy *glazy // rows are read through indexes as probes ask for them (rows holds what was read)
+}
+
+// glazy reads a table's rows through its column indexes, a probe at a time, instead of
+// loading the whole table: a join or WHERE that compares indexed columns with = reads only
+// the rows it can match.
+type glazy struct {
+	mt    *managedTable
+	eqs   []glazyEq
+	seen  map[uint64]int32
+	cache map[string][]int32
+}
+
+type glazyEq struct {
+	col   string // stored column name
+	aff   byte
+	other gExpr // the value: constants, outer values or earlier sources only
+}
+
+// lazyProbe returns the rows that may satisfy every equality (callers check the conditions
+// again). ok=false: a value cannot be looked up exactly (a REAL); read the whole table instead.
+func (t *gtable) lazyProbe(env *genv) ([]int32, bool, error) {
+	lz := t.lazy
+	vals := make([]string, len(lz.eqs))
+	for i, q := range lz.eqs {
+		v, err := q.other.eval(env)
+		if err != nil {
+			return nil, false, err
+		}
+		switch v.k {
+		case gNull:
+			return nil, true, nil // = NULL matches nothing
+		case gReal:
+			return nil, false, nil
+		}
+		s, _ := storeText(v, q.aff)
+		vals[i] = s
+	}
+	key := strings.Join(vals, "\x00")
+	if c, ok := lz.cache[key]; ok {
+		return c, true, nil
+	}
+	var where Expr
+	for i, q := range lz.eqs {
+		var c Expr = &CompareExpr{Col: q.col, Op: "=", Val: vals[i]}
+		if where == nil {
+			where = c
+		} else {
+			where = &BinaryExpr{Op: "AND", Left: where, Right: c}
+		}
+	}
+	docs, ok, err := lz.mt.indexedCandidatesCols(where, nil)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	out := make([]int32, 0, len(docs))
+	for _, d := range docs {
+		i, ok := lz.seen[d.ID]
+		if !ok {
+			i = int32(len(t.rows))
+			t.rows = append(t.rows, docRow(d, t.meta))
+			t.ids = append(t.ids, d.ID)
+			lz.seen[d.ID] = i
+		}
+		out = append(out, i)
+	}
+	lz.cache[key] = out
+	return out, true, nil
 }
 
 // probe returns the rows whose column col may equal v (callers check the condition again).
@@ -147,6 +215,53 @@ type gexec struct {
 	tables map[string]*gtable
 	corr   map[*gSelect]bool
 	cache  map[*gSelect]*gsub
+}
+
+// firstRows is a table holding only its first n rows in row order (nil when it cannot be read so).
+func (x *gexec) firstRows(name string, meta *gmeta, n int) (*gtable, error) {
+	if x.tables[name] != nil || isMasterName(name) || name == sequenceName {
+		return nil, nil
+	}
+	mt, err := x.managed(name)
+	if err != nil || len(mt.spec.Columns) == 0 || mt.target.IsAppendOnly() || x.tx.hasStaged(mt.spec.Name) {
+		return nil, nil
+	}
+	docs, err := scanLimit(mt.target, nil, n)
+	if err != nil {
+		return nil, err
+	}
+	t := &gtable{name: name, meta: meta, rows: make([][]gval, len(docs)), ids: make([]uint64, len(docs))}
+	for i := range docs {
+		t.rows[i] = docRow(docs[i], meta)
+		t.ids[i] = docs[i].ID
+	}
+	return t, nil
+}
+
+// lazyTable is a table read through its indexes for the equalities eqs, or nil when that does
+// not apply (no declared columns, none of the columns indexed and TEXT or INTEGER, or rows
+// changed earlier in the open transaction). Equalities on other columns are left to the
+// conditions checked on each row.
+func (x *gexec) lazyTable(name string, meta *gmeta, eqs []glazyEq) *gtable {
+	if len(eqs) == 0 || x.tables[name] != nil || isMasterName(name) || name == sequenceName {
+		return nil
+	}
+	mt, err := x.managed(name)
+	if err != nil || len(mt.spec.Columns) == 0 || x.tx.hasStaged(mt.spec.Name) {
+		return nil
+	}
+	mt.idxMu.RLock()
+	defer mt.idxMu.RUnlock()
+	var use []glazyEq // the equalities an index answers (the others are checked on the rows)
+	for _, q := range eqs {
+		if mt.fieldIdx[q.col] != nil && (q.aff == affText || q.aff == affInt) {
+			use = append(use, q)
+		}
+	}
+	if len(use) == 0 {
+		return nil
+	}
+	return &gtable{name: name, meta: meta, lazy: &glazy{mt: mt, eqs: use, seen: map[uint64]int32{}, cache: map[string][]int32{}}}
 }
 
 func (c *Catalog) newGexec(tx *TxState) *gexec {
@@ -606,17 +721,23 @@ func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]s
 				aff[j] = affBlob
 			}
 			s.t = &gtable{name: f.alias, meta: newMeta(cols, aff), rows: rows, ids: make([]uint64, len(rows))}
-		} else {
+		} else if x.tables[f.table] != nil || isMasterName(f.table) || f.table == sequenceName {
 			t, err := x.table(f.table)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			s.t = t
+		} else if _, err := x.managed(f.table); err != nil {
+			return nil, nil, nil, err
 		}
 		if s.name == "" {
 			s.name = f.table
 		}
-		s.meta = s.t.meta
+		if s.t != nil {
+			s.meta = s.t.meta
+		} else {
+			s.meta = x.metaOnly(f.table) // rows are read below, once the conditions are known
+		}
 		srcs[i] = s
 	}
 	n := len(srcs)
@@ -681,6 +802,77 @@ func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]s
 			}
 		}
 	}
+	if stop == 0 {
+		// LIMIT 0 gives no rows: read none, but check the columns as a NULL row (a query for
+		// whether a column exists must still fail when it does not)
+		b := make([]gbind, n)
+		for i := range srcs {
+			b[i] = gbind{name: srcs[i].name, table: srcs[i].table, meta: srcs[i].meta, row: make([]gval, len(srcs[i].meta.cols))}
+		}
+		env := &genv{x: x, row: b, outer: outer, items: items}
+		if _, _, err := x.project(core, env, order); err != nil {
+			return nil, nil, nil, err
+		}
+		for _, conds := range append(append([][]gExpr{}, onAt...), whereAt...) {
+			for _, c := range conds {
+				if _, err := c.eval(env); err != nil {
+					return nil, nil, nil, err
+				}
+			}
+		}
+		return outputNames(core, srcs), nil, nil, nil
+	}
+	// a table not read yet is read through its indexes when every row it can give is reached
+	// through = on indexed columns; otherwise whole
+	for k := range srcs {
+		if srcs[k].t != nil {
+			continue
+		}
+		var eqs []glazyEq
+		cands := onAt[k]
+		if srcs[k].join != "LEFT" {
+			cands = append(append([]gExpr{}, onAt[k]...), whereAt[k]...)
+		}
+		for _, c := range cands {
+			b, ok := c.(*gBin)
+			if !ok || b.op != "=" {
+				continue
+			}
+			for _, side := range [2][2]gExpr{{b.l, b.r}, {b.r, b.l}} {
+				col, ok := side[0].(*gCol)
+				if !ok || resolveSource(col, srcs) != k || isRowidName(col.name) {
+					continue
+				}
+				if len(subqueriesOf(side[1])) > 0 || levelOf(side[1], srcs, items) >= k {
+					continue
+				}
+				if _, isCollate := side[1].(*gCollate); isCollate {
+					continue
+				}
+				j := srcs[k].meta.idx[col.name]
+				eqs = append(eqs, glazyEq{col: col.name, aff: srcs[k].meta.aff[j], other: side[1]})
+				break
+			}
+		}
+		if t := x.lazyTable(srcs[k].table, srcs[k].meta, eqs); t != nil {
+			srcs[k].t = t
+			continue
+		}
+		if n == 1 && stop > 0 && len(onAt[0]) == 0 && len(whereAt[0]) == 0 && len(whereAt[1]) == 0 {
+			// one table, no condition, a LIMIT: the first rows are enough
+			if t, err := x.firstRows(srcs[0].table, srcs[0].meta, stop); err != nil {
+				return nil, nil, nil, err
+			} else if t != nil {
+				srcs[0].t = t
+				continue
+			}
+		}
+		t, err := x.table(srcs[k].table)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		srcs[k].t, srcs[k].meta = t, t.meta
+	}
 
 	isAgg := coreIsAgg(core, order)
 	names := outputNames(core, srcs)
@@ -731,7 +923,23 @@ func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]s
 		env := &genv{x: x, row: cur[:k+1], outer: outer, items: items}
 		var cand []int32
 		all := true
-		if p := probes[k]; p != nil {
+		if s.t.lazy != nil {
+			c, ok, err := s.t.lazyProbe(&genv{x: x, row: cur[:k], outer: outer, items: items})
+			if err != nil {
+				return err
+			}
+			if !ok { // read the whole table from now on
+				t, err := x.table(s.table)
+				if err != nil {
+					return err
+				}
+				srcs[k].t = t
+				s = srcs[k]
+			} else {
+				cand, all = c, false
+			}
+		}
+		if p := probes[k]; p != nil && s.t.lazy == nil {
 			v, err := p.other.eval(&genv{x: x, row: cur[:k], outer: outer, items: items})
 			if err != nil {
 				return err
