@@ -42,6 +42,7 @@ type Options struct {
 	SyncPolicy           fsutil.SyncPolicy
 	AutoCompactSegments  int
 	AutoCompactDeadRatio float64
+	FullText             string // which fields to put in the full-text index (tokenizer.Select)
 }
 
 type BatchItem struct {
@@ -70,6 +71,7 @@ type SearchHit struct {
 }
 
 type Store struct {
+	text       tokenizer.Selection
 	mu         sync.RWMutex
 	compactMu  sync.Mutex
 	compactWg  sync.WaitGroup
@@ -111,6 +113,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	fsutil.CleanupTempEntries(segRoot)
 
 	s := &Store{
+		text:     tokenizer.Select(opts.FullText),
 		dir:      dir,
 		opts:     opts,
 		lock:     lock,
@@ -605,7 +608,7 @@ func (s *Store) compactSegments(flushFirst bool) error {
 	inverted := map[string][]posting.Entry{}
 	if layout != segment.LayoutColumnar {
 		for _, d := range allDocs {
-			for tok, freq := range tokenizer.Tokenize(d.Payload, d.Fields) {
+			for tok, freq := range tokenizer.TokenizeSelected(d.Payload, d.Fields, s.text) {
 				inverted[tok] = append(inverted[tok], posting.Entry{DocID: d.ID, Freq: freq})
 			}
 		}
@@ -944,7 +947,7 @@ func (s *Store) applyPut(doc segment.Document) {
 	if doc.Key != "" {
 		s.memKeys[doc.Key] = doc.ID
 	}
-	for tok, freq := range tokenizer.Tokenize(doc.Payload, doc.Fields) {
+	for tok, freq := range tokenizer.TokenizeSelected(doc.Payload, doc.Fields, s.text) {
 		s.memIndex[tok] = append(s.memIndex[tok], posting.Entry{DocID: doc.ID, Freq: freq})
 	}
 }
@@ -1129,3 +1132,6 @@ func (s *Store) GetMany(ids []uint64) ([]segment.Document, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
+
+// TextIndexed reports whether a column's text is in the full-text index, so a term search can stand in for a scan.
+func (s *Store) TextIndexed(col string) bool { return s.text.Has(col) }

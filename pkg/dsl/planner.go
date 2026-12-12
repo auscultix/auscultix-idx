@@ -32,6 +32,7 @@ func (mt *managedTable) indexedColumns() []string {
 		}
 	}
 	add(mt.spec.AutoIncCol)
+	add(mt.spec.TimeCol)
 	return out
 }
 

@@ -9,6 +9,58 @@ import (
 	"unicode/utf8"
 )
 
+// Selection says which fields go into the full-text index: "" or "all", "none", or a comma list
+// of column names ("payload" for the payload).
+type Selection struct {
+	none bool
+	cols map[string]bool // nil = all
+}
+
+func Select(spec string) Selection {
+	spec = strings.ToLower(strings.TrimSpace(spec))
+	switch spec {
+	case "", "all":
+		return Selection{}
+	case "none":
+		return Selection{none: true}
+	}
+	s := Selection{cols: map[string]bool{}}
+	for _, c := range strings.Split(spec, ",") {
+		if c = strings.TrimSpace(c); c != "" {
+			s.cols[c] = true
+		}
+	}
+	return s
+}
+
+// Has reports whether a column's text is in the full-text index.
+func (s Selection) Has(col string) bool {
+	if s.none {
+		return false
+	}
+	return s.cols == nil || s.cols[strings.ToLower(col)]
+}
+
+// TokenizeSelected tokenizes only the selected fields.
+func TokenizeSelected(payload []byte, fields map[string]string, sel Selection) map[string]uint32 {
+	if sel.none {
+		return nil
+	}
+	if sel.cols == nil {
+		return Tokenize(payload, fields)
+	}
+	picked := map[string]string{}
+	for k, v := range fields {
+		if sel.cols[strings.ToLower(k)] {
+			picked[k] = v
+		}
+	}
+	if !sel.cols["payload"] {
+		payload = nil
+	}
+	return Tokenize(payload, picked)
+}
+
 // Tokenize converts an arbitrary payload and optional metadata fields into term -> frequency.
 func Tokenize(payload []byte, fields map[string]string) map[string]uint32 {
 	freqs := map[string]uint32{}

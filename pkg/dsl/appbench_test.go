@@ -66,8 +66,12 @@ func TestAppBench(t *testing.T) {
 		}
 		return r
 	}
-	must(`CREATE TABLE scans (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, status STRING)`)
-	must(`CREATE TABLE interfaces (id INTEGER PRIMARY KEY AUTOINCREMENT, scan_id INTEGER, kind STRING, uid STRING, fingerprint STRING, data STRING)`)
+	with := ""
+	if tt := os.Getenv("IDX_APPBENCH_TYPE"); tt != "" {
+		with = " WITH (type='" + tt + "')"
+	}
+	must(`CREATE TABLE scans (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, status STRING)` + with)
+	must(`CREATE TABLE interfaces (id INTEGER PRIMARY KEY AUTOINCREMENT, scan_id INTEGER, kind STRING, uid STRING, fingerprint STRING, data STRING)` + with)
 	must(`CREATE INDEX ix_scan_project ON scans (project_id)`)
 	must(`CREATE INDEX ix_if_scan ON interfaces (scan_id)`)
 	for s := 1; s <= 200; s++ {

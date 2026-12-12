@@ -30,6 +30,9 @@ type TableSpec struct {
 	PrimaryKey []string    `json:"primaryKey,omitempty"`
 	UniqueKeys [][]string  `json:"uniqueKeys,omitempty"`
 	Indexes    []string    `json:"indexes,omitempty"`
+	Type       string      `json:"type,omitempty"`     // purpose: record, log, analytics, search, kv, timeseries
+	FullText   string      `json:"fulltext,omitempty"` // "all", "none" or a comma list of columns
+	TimeCol    string      `json:"timeCol,omitempty"`  // timeseries
 }
 
 type catalogFile struct {
@@ -58,6 +61,8 @@ type Catalog struct {
 	tables       map[string]*managedTable
 	txLockMu     sync.Mutex
 	activeWriter *TxState
+	// BusyTimeout is how long a write waits for another transaction to finish (default 10s).
+	BusyTimeout time.Duration
 }
 
 func OpenCatalog(dir string) (*Catalog, error) {
@@ -138,6 +143,7 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 		st, err := store.Open(tblDir, store.Options{
 			Layout:     layout,
 			SyncPolicy: fsutil.SyncPolicy(spec.Sync),
+			FullText:   spec.FullText,
 		})
 		if err != nil {
 			return nil, err
@@ -157,6 +163,7 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 		lg, err := appendlog.Open(tblDir, appendlog.Options{
 			Layout:     layout,
 			SyncPolicy: fsutil.SyncPolicy(spec.Sync),
+			FullText:   spec.FullText,
 		})
 		if err != nil {
 			return nil, err
@@ -1201,6 +1208,12 @@ func (c *Catalog) execCreateTable(s *CreateTableStmt) (*Result, error) {
 		AutoIncCol: s.AutoIncCol,
 		PrimaryKey: s.PrimaryKey,
 		UniqueKeys: s.UniqueKeys,
+		Type:       s.Options["type"],
+		FullText:   s.Options["fulltext"],
+		TimeCol:    s.Options["time"],
+	}
+	if err := applyTableType(&spec, s.Options); err != nil {
+		return nil, err
 	}
 	mt, err := c.openTableDir(spec)
 	if err != nil {
@@ -1217,6 +1230,7 @@ func (c *Catalog) execCreateTable(s *CreateTableStmt) (*Result, error) {
 		Affected: 1,
 		Rows: []map[string]any{{
 			"table":  spec.Name,
+			"type":   spec.Type,
 			"mode":   spec.Mode,
 			"layout": spec.Layout,
 		}},
@@ -1263,6 +1277,7 @@ func (c *Catalog) execShowTables() (*Result, error) {
 		st := mt.target.Stats()
 		rows = append(rows, map[string]any{
 			"table":            mt.spec.Name,
+			"type":             mt.spec.Type,
 			"mode":             mt.spec.Mode,
 			"layout":           mt.spec.Layout,
 			"docs":             st.TotalDocs,

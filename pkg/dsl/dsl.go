@@ -39,6 +39,7 @@ type Target interface {
 	Search(query string, limit int, loadPayload bool) ([]store.SearchHit, error)
 	AllDocs() ([]segment.Document, error)
 	GetMany(ids []uint64) ([]segment.Document, error)
+	TextIndexed(col string) bool
 	SegmentsSnapshot() ([]*segment.Reader, int)
 	Flush() error
 	Compact() error
@@ -62,6 +63,7 @@ func (m MutableTarget) Search(q string, l int, p bool) ([]store.SearchHit, error
 	return m.S.Search(q, l, p)
 }
 func (m MutableTarget) AllDocs() ([]segment.Document, error) { return m.S.AllDocs() }
+func (m MutableTarget) TextIndexed(col string) bool          { return m.S.TextIndexed(col) }
 func (m MutableTarget) GetMany(ids []uint64) ([]segment.Document, error) {
 	return m.S.GetMany(ids)
 }
@@ -91,6 +93,7 @@ func (a AppendTarget) Search(q string, l int, p bool) ([]store.SearchHit, error)
 	return a.L.Search(q, l, p)
 }
 func (a AppendTarget) AllDocs() ([]segment.Document, error) { return a.L.AllDocs() }
+func (a AppendTarget) TextIndexed(col string) bool          { return a.L.TextIndexed(col) }
 func (a AppendTarget) GetMany(ids []uint64) ([]segment.Document, error) {
 	return a.L.GetMany(ids)
 }
@@ -401,7 +404,7 @@ func fetchCandidatesLimit(target Target, where Expr, limit int) ([]segment.Docum
 		}
 	}
 
-	if idxQ, ok := extractIndexSeed(where); ok && idxQ != "" {
+	if idxQ, ok := extractIndexSeed(where, target.TextIndexed); ok && idxQ != "" {
 		hits, err := target.Search(idxQ, limit, true)
 		if err != nil {
 			return nil, err
@@ -422,11 +425,14 @@ func fetchCandidatesLimit(target Target, where Expr, limit int) ([]segment.Docum
 }
 
 // extractIndexSeed extracts a sound inverted-index pre-filter query when possible.
-func extractIndexSeed(ex Expr) (string, bool) {
+func extractIndexSeed(ex Expr, indexed func(string) bool) (string, bool) {
 	switch e := ex.(type) {
 	case *CompareExpr:
-		if e.Col == "key" || e.Col == "doc_id" {
+		if e.Col == "key" || e.Col == "doc_id" || e.ValCol != "" {
 			return "", false
+		}
+		if !indexed(e.Col) {
+			return "", false // the column's text is not in the full-text index: scan instead
 		}
 		val := strings.ToLower(strings.TrimSpace(e.Val))
 		switch e.Op {
@@ -449,8 +455,8 @@ func extractIndexSeed(ex Expr) (string, bool) {
 		}
 	case *BinaryExpr:
 		if e.Op == "AND" {
-			l, okL := extractIndexSeed(e.Left)
-			r, okR := extractIndexSeed(e.Right)
+			l, okL := extractIndexSeed(e.Left, indexed)
+			r, okR := extractIndexSeed(e.Right, indexed)
 			if okL && okR {
 				return l + " " + r, true
 			}

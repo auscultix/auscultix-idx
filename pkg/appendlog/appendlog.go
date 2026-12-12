@@ -31,6 +31,7 @@ type Options struct {
 	PartThresholdBytes int64
 	Layout             segment.Layout
 	SyncPolicy         fsutil.SyncPolicy
+	FullText           string
 }
 
 type ChainLink struct {
@@ -47,6 +48,7 @@ type RecordInput struct {
 }
 
 type Log struct {
+	text     tokenizer.Selection
 	mu       sync.RWMutex
 	dir      string
 	opts     Options
@@ -78,6 +80,7 @@ func Open(dir string, opts Options) (*Log, error) {
 	fsutil.CleanupTempEntries(partsRoot)
 
 	l := &Log{
+		text:     tokenizer.Select(opts.FullText),
 		dir:      dir,
 		opts:     opts,
 		lock:     lock,
@@ -569,7 +572,7 @@ func (l *Log) applyAppend(doc segment.Document) {
 	for k, v := range doc.Fields {
 		l.memBytes += int64(len(k) + len(v))
 	}
-	for tok, freq := range tokenizer.Tokenize(doc.Payload, doc.Fields) {
+	for tok, freq := range tokenizer.TokenizeSelected(doc.Payload, doc.Fields, l.text) {
 		l.memIndex[tok] = append(l.memIndex[tok], posting.Entry{DocID: doc.ID, Freq: freq})
 	}
 }
@@ -682,3 +685,6 @@ func (l *Log) GetMany(ids []uint64) ([]segment.Document, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
+
+// TextIndexed reports whether a column's text is in the full-text index.
+func (l *Log) TextIndexed(col string) bool { return l.text.Has(col) }

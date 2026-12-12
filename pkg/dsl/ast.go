@@ -239,8 +239,11 @@ type SimpleStmt struct {
 }
 
 type ColumnDef struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	NotNull    bool   `json:"notNull,omitempty"`
+	HasDefault bool   `json:"hasDefault,omitempty"`
+	Default    string `json:"default,omitempty"` // literal, or CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME
 }
 
 type CreateTableStmt struct {
@@ -250,8 +253,8 @@ type CreateTableStmt struct {
 	AutoIncCol  string            `json:"autoIncCol,omitempty"`
 	PrimaryKey  []string          `json:"primaryKey,omitempty"`
 	UniqueKeys  [][]string        `json:"uniqueKeys,omitempty"`
-	Mode        string            `json:"mode"`   // "mutable" | "append_only"
-	Layout      string            `json:"layout"` // "hybrid" | "row" | "columnar"
+	Mode        string            `json:"mode"`           // "mutable" | "append_only"
+	Layout      string            `json:"layout"`         // "hybrid" | "row" | "columnar"
 	Sync        string            `json:"sync,omitempty"` // "never" | "batch" | "always"
 	Options     map[string]string `json:"options,omitempty"`
 }
@@ -528,6 +531,8 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 				return nil, fmt.Errorf("unexpected EOF in column list")
 			}
 			colName := strings.ToLower(colTok.val)
+			var notNull, hasDef bool
+			var defVal string
 			colType := "STRING"
 			if nt, ok := p.peek(); ok && nt.val != "," && nt.val != ")" {
 				colType = strings.ToUpper(nt.val)
@@ -557,17 +562,29 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 					st.UniqueKeys = append(st.UniqueKeys, []string{colName})
 				case "NOT":
 					p.next()
-					_ = p.matchUpper("NULL")
+					if !p.matchUpper("NULL") {
+						return nil, fmt.Errorf("expected NULL after NOT in column %s", colName)
+					}
+					notNull = true
+				case "NULL":
+					p.next()
 				case "DEFAULT":
 					p.next()
-					_, _ = p.next()
+					v, isNull, err := p.parseDefault()
+					if err != nil {
+						return nil, fmt.Errorf("column %s: %w", colName, err)
+					}
+					hasDef, defVal = !isNull, v
 				default:
 					return nil, fmt.Errorf("unexpected column constraint %q", ck)
 				}
 			}
 			st.Columns = append(st.Columns, ColumnDef{
-				Name: colName,
-				Type: colType,
+				Name:       colName,
+				Type:       colType,
+				NotNull:    notNull,
+				HasDefault: hasDef,
+				Default:    defVal,
 			})
 		}
 		if err := p.expectSym(")"); err != nil {
@@ -625,11 +642,55 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 	return st, nil
 }
 
+// parseDefault reads a DEFAULT value: a literal, a signed number, NULL, CURRENT_TIMESTAMP/DATE/TIME,
+// or one of these in parentheses.
+func (p *parser) parseDefault() (string, bool, error) {
+	paren := p.matchUpper("(")
+	t, ok := p.next()
+	if !ok {
+		return "", false, fmt.Errorf("expected DEFAULT value")
+	}
+	val, isNull := t.val, false
+	switch {
+	case t.kind == "sym" && (t.val == "-" || t.val == "+"):
+		n, ok := p.next()
+		if !ok || n.kind != "num" {
+			return "", false, fmt.Errorf("expected number after %s in DEFAULT", t.val)
+		}
+		val = strings.TrimPrefix(t.val, "+") + n.val
+	case t.kind == "str" || t.kind == "num":
+	case t.kind == "ident":
+		switch strings.ToUpper(t.val) {
+		case "NULL":
+			isNull = true
+		case "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME":
+			val = strings.ToUpper(t.val)
+		case "TRUE":
+			val = "1"
+		case "FALSE":
+			val = "0"
+		default:
+			return "", false, fmt.Errorf("unsupported DEFAULT %q", t.val)
+		}
+	default:
+		return "", false, fmt.Errorf("unsupported DEFAULT %q", t.val)
+	}
+	if paren {
+		if err := p.expectSym(")"); err != nil {
+			return "", false, err
+		}
+	}
+	return val, isNull, nil
+}
+
 func applyTableOption(st *CreateTableStmt, key, val string) error {
 	k := strings.ToLower(strings.TrimSpace(key))
 	v := strings.ToLower(strings.TrimSpace(val))
 	st.Options[k] = v
 	switch k {
+	case "type", "purpose":
+		st.Options["type"] = v
+	case "fulltext", "time":
 	case "mode":
 		switch v {
 		case "mutable", "rw", "read_write":

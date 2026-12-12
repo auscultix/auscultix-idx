@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/segment"
@@ -179,16 +180,36 @@ func (tx *TxState) overlayDocs(table string, docs []segment.Document, filter Exp
 	return out
 }
 
+// acquireWriteLock waits (up to BusyTimeout) while another transaction holds the write lock,
+// like SQLite's busy timeout, instead of failing at once.
 func (c *Catalog) acquireWriteLock(tx *TxState) error {
-	c.txLockMu.Lock()
-	defer c.txLockMu.Unlock()
-	if c.activeWriter != nil && c.activeWriter != tx {
-		return fmt.Errorf("database is locked: another write transaction is active")
+	wait := time.Duration(0)
+	deadline := time.Now().Add(c.busyTimeout())
+	for {
+		c.txLockMu.Lock()
+		if c.activeWriter == nil || c.activeWriter == tx {
+			if tx != nil && tx.IsActive() {
+				c.activeWriter = tx
+			}
+			c.txLockMu.Unlock()
+			return nil
+		}
+		c.txLockMu.Unlock()
+		if time.Now().After(deadline) {
+			return fmt.Errorf("database is locked: another write transaction is active")
+		}
+		if wait < 10*time.Millisecond {
+			wait += 500 * time.Microsecond
+		}
+		time.Sleep(wait)
 	}
-	if tx != nil && tx.IsActive() {
-		c.activeWriter = tx
+}
+
+func (c *Catalog) busyTimeout() time.Duration {
+	if c.BusyTimeout > 0 {
+		return c.BusyTimeout
 	}
-	return nil
+	return 10 * time.Second
 }
 
 func (c *Catalog) releaseWriteLock(tx *TxState) {
@@ -750,6 +771,9 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 				}
 			}
 		}
+		if err := mt.applyDefaults(cols, fields); err != nil {
+			return nil, err
+		}
 		if len(fields) == 0 {
 			fields = nil
 		}
@@ -1022,6 +1046,9 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 		}
 
 		updated := segment.Document{Key: newKey, Fields: newFields, Payload: newPayload}
+		if err := mt.checkNotNull(newFields); err != nil {
+			return nil, err
+		}
 		if _, ckName, conflict := mt.findConflictWithStageLocked(updated, nil, stage, d.ID); conflict {
 			return nil, fmt.Errorf("UNIQUE/PRIMARY KEY constraint failed (%s)", ckName)
 		}
