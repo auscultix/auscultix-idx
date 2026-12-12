@@ -219,6 +219,8 @@ func (c *Connector) dispatchRPC(ctx context.Context, logical *Connection, op byt
 				b, _ := json.Marshal(rpcQueryResp{OK: false, Error: err.Error()})
 				return b
 			}
+		} else {
+			logical.DetachSession()
 		}
 		if req.ReadOnly {
 			logical.mu.Lock()

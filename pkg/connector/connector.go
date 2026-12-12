@@ -352,6 +352,7 @@ type Connection struct {
 	defaultTable string
 	createdAt    time.Time
 	tx           *dsl.TxState
+	home         *dsl.TxState // the connection's own transaction while a session's is attached
 	closed       bool
 }
 
@@ -371,7 +372,13 @@ func (cn *Connection) BeginSession(opts SessionOptions) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cn.sessionID == "" {
+		cn.home = cn.tx
+	}
 	cn.sessionID = s.ID
+	if s.tx != nil { // the session's transaction, as AttachSession does
+		cn.tx = s.tx
+	}
 	return s, nil
 }
 
@@ -384,6 +391,9 @@ func (cn *Connection) AttachSession(sessionID string) error {
 	s, err := cn.connector.GetSession(sessionID)
 	if err != nil {
 		return err
+	}
+	if cn.sessionID == "" {
+		cn.home = cn.tx
 	}
 	cn.sessionID = s.ID
 	if s.tx != nil {
@@ -522,3 +532,17 @@ func (cn *Connection) Close() error {
 
 // Catalog is the catalog this connector serves.
 func (c *Connector) Catalog() *dsl.Catalog { return c.catalog }
+
+// DetachSession goes back to the connection's own transaction: a request without a session
+// must not run inside the transaction of the session used before it on the same stream.
+func (cn *Connection) DetachSession() {
+	cn.mu.Lock()
+	defer cn.mu.Unlock()
+	if cn.sessionID == "" {
+		return
+	}
+	cn.sessionID = ""
+	if cn.home != nil {
+		cn.tx, cn.home = cn.home, nil
+	}
+}

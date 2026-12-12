@@ -322,6 +322,7 @@ type AlterTableStmt struct {
 	Table  string
 	Column ColumnDef
 	ColSQL string // the column definition as written
+	Drop   string // ALTER TABLE t DROP [COLUMN] c
 }
 
 type TxStmt struct {
@@ -938,8 +939,16 @@ func (p *parser) parseAlterTable() (*AlterTableStmt, error) {
 	if !ok || tblTok.val == ";" {
 		return nil, fmt.Errorf("expected table name")
 	}
+	if p.matchUpper("DROP") {
+		_ = p.matchUpper("COLUMN")
+		ct, ok := p.next()
+		if !ok || ct.val == ";" {
+			return nil, fmt.Errorf("expected column name")
+		}
+		return &AlterTableStmt{Table: strings.ToLower(tblTok.val), Drop: strings.ToLower(ct.val)}, nil
+	}
 	if !p.matchUpper("ADD") {
-		return nil, fmt.Errorf("expected ADD in ALTER TABLE")
+		return nil, fmt.Errorf("expected ADD or DROP in ALTER TABLE")
 	}
 	_ = p.matchUpper("COLUMN")
 	colStart := p.pos

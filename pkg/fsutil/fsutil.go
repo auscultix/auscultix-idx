@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 )
 
 // SyncPolicy controls WAL fsync durability vs write throughput.
@@ -44,7 +46,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameRetry(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -88,4 +90,18 @@ func CleanupTempEntries(dir string) {
 			_ = os.RemoveAll(filepath.Join(dir, name))
 		}
 	}
+}
+
+// renameRetry: on Windows a scanner or indexer may hold the target open for a moment
+// ("Access is denied"); try again for up to two seconds before giving up.
+func renameRetry(from, to string) error {
+	var err error
+	for i := 0; i < 40; i++ {
+		if err = os.Rename(from, to); err == nil || runtime.GOOS != "windows" ||
+			!(os.IsPermission(err) || strings.Contains(err.Error(), "used by another process")) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return err
 }

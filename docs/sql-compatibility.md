@@ -51,7 +51,7 @@ Statements the narrow grammar above does not read run on a general executor with
 - **Functions:** `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, two-argument `MAX` / `MIN`, `ABS`, `SIGN`, `ROUND`, `LENGTH`, `LOWER`, `UPPER`, `TRIM` family, `REPLACE`, `SUBSTR`, `INSTR`, `TYPEOF`, `QUOTE`, `HEX`, `CHAR`, `UNICODE`, `PRINTF` / `FORMAT`; `CAST`; `LIKE` (with `ESCAPE`), `GLOB`, `BETWEEN`, `COLLATE NOCASE`.
 - **Dates:** `CURRENT_DATE` / `TIME` / `TIMESTAMP`, `DATE`, `TIME`, `DATETIME`, `JULIANDAY`, `UNIXEPOCH`, `STRFTIME`, with time zones in the text (`+09:00`, `Z`) and the modifiers `±N days|hours|minutes|seconds|months|years`, `start of day|month|year`, `weekday N`, `localtime`, `utc`.
 - **Writes:** `INSERT ... SELECT`, `REPLACE INTO`, `INSERT OR <policy>`, `DEFAULT VALUES`; `ON CONFLICT (...) DO UPDATE SET col = <expression over the old row and excluded.*> [WHERE ...]`; `UPDATE` and `DELETE` with any expression and subqueries in `SET` and `WHERE`. All of them work inside transactions and see rows written earlier in it.
-- **Schema reading:** `sqlite_master` lists the application's tables (not the engine's `sys_` tables) with the `CREATE TABLE` text as written; `ALTER TABLE ADD COLUMN` adds the column to that text, as SQLite does, and fills the default into existing rows. `PRAGMA table_info(t)` / `table_xinfo(t)` return SQLite's columns; other pragmas (`foreign_keys`, `journal_mode`, ...) are accepted and return nothing.
+- **Schema reading:** `sqlite_master` lists the application's tables (not the engine's `sys_` tables) with the `CREATE TABLE` text as written; `ALTER TABLE ADD COLUMN` adds the column to that text, as SQLite does, and fills the default into existing rows; `ALTER TABLE t DROP [COLUMN] c` removes a column (refused for key, unique, indexed and foreign-key columns, as in SQLite) and clears its values. `PRAGMA table_info(t)` / `table_xinfo(t)` return SQLite's columns; other pragmas (`foreign_keys`, `journal_mode`, ...) are accepted and return nothing.
 - **Accepted and ignored in `CREATE TABLE`:** `WITHOUT ROWID`, `STRICT`.
 - **Join results** are keyed by plain column names (`cve`, not `a.cve`), as SQLite names them; a repeated name gets a suffix (`name:1`). `Result.Columns` lists the names in order.
 - **Not yet:** window functions (`OVER (...)`), `FILTER`, `WITH` (common table expressions), `RETURNING`, subqueries inside `ON CONFLICT DO UPDATE`, and the `sqlite_sequence` table. A column named `key`, `payload` or `doc_id` clashes with the engine's own fields.
@@ -175,6 +175,8 @@ CREATE TABLE findings (..., component_id INTEGER,
 ## Talking over standard input/output
 
 `auscultix-idx serve -stdio -db <dir>` answers the framed RPC (see the clients) on its standard input and output, with no network port and no token, and ends when its input closes. Frames are never compressed in this mode, so a client needs no zstd. `clients/python` has `AuscultixPipeClient`, which starts the engine this way. Useful where local TCP connections are unreliable or unwanted (a desktop app that owns its data).
+
+Sessions on one stream: a request that names a session runs in that session's transaction; a request without one runs outside every session (it does not see another session's uncommitted rows).
 
 ## System tables (monitoring)
 

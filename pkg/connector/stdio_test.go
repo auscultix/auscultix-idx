@@ -54,6 +54,23 @@ func TestServeStdio(t *testing.T) {
 	if rows := r["result"].(map[string]any)["rows"].([]any); len(rows) != 200 {
 		t.Fatalf("rows %d", len(rows))
 	}
+	// a session's open transaction stays in that session: a request without one does not see it
+	sess := call(opCreateSession, map[string]any{"clientId": "a"})["session"].(map[string]any)["id"]
+	inSess := func(sql string) map[string]any {
+		t.Helper()
+		r := call(opQuery, map[string]any{"sessionId": sess, "sql": sql})
+		if r["ok"] != true {
+			t.Fatalf("%s: %v", sql, r)
+		}
+		return r
+	}
+	inSess("BEGIN")
+	inSess("INSERT INTO t (id, v) VALUES (500, 'x')")
+	r = call(opQuery, map[string]any{"sql": "SELECT COUNT(*) AS n FROM t"})
+	if n := r["result"].(map[string]any)["rows"].([]any)[0].(map[string]any)["n"]; n != float64(200) {
+		t.Fatalf("outside the session: %v rows", n)
+	}
+	inSess("ROLLBACK")
 	inW.Close() // the parent goes away: the server returns
 	select {
 	case err := <-done:

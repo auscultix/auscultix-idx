@@ -353,6 +353,10 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 		case *CreateIndexStmt:
 			res, execErr = c.execCreateIndex(s)
 		case *AlterTableStmt:
+			if s.Drop != "" {
+				res, execErr = c.execDropColumn(s, tx)
+				break
+			}
 			res, execErr = c.execAlterTable(s)
 			if execErr == nil && s.Column.HasDefault && !strings.HasPrefix(s.Column.Default, "CURRENT_") {
 				// rows written before the column existed read its default, as in SQLite
@@ -811,6 +815,9 @@ func (c *Catalog) execAlterTable(s *AlterTableStmt) (*Result, error) {
 		}
 	}
 	mt.spec.Columns = append(mt.spec.Columns, s.Column)
+	mt.idxMu.Lock()
+	mt.colTypes[strings.ToLower(s.Column.Name)] = strings.ToUpper(s.Column.Type) // results typed like the other columns
+	mt.idxMu.Unlock()
 	prevSQL := mt.spec.SQL
 	if i := strings.LastIndex(prevSQL, ")"); i > 0 && s.ColSQL != "" { // as SQLite does
 		mt.spec.SQL = strings.TrimRight(prevSQL[:i], " \t\r\n") + ", " + s.ColSQL + prevSQL[i:]
@@ -1616,4 +1623,64 @@ func copyFileSynced(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// execDropColumn: ALTER TABLE t DROP COLUMN c, refused (as in SQLite) for key, unique, indexed
+// and foreign-key columns. The values are cleared first, so adding the column again starts empty.
+func (c *Catalog) execDropColumn(s *AlterTableStmt, tx *TxState) (*Result, error) {
+	name := strings.ToLower(s.Table)
+	c.mu.RLock()
+	mt, ok := c.tables[name]
+	c.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("table %q does not exist", name)
+	}
+	col := s.Drop
+	at := -1
+	for i, cd := range mt.spec.Columns {
+		if strings.EqualFold(cd.Name, col) {
+			at = i
+			if cd.Ref != nil {
+				return nil, fmt.Errorf("cannot drop column %q: it is a foreign key", col)
+			}
+		}
+	}
+	if at < 0 {
+		return nil, fmt.Errorf("no such column: %q", col)
+	}
+	for _, k := range mt.spec.PrimaryKey {
+		if strings.EqualFold(k, col) {
+			return nil, fmt.Errorf("cannot drop PRIMARY KEY column %q", col)
+		}
+	}
+	for _, uk := range mt.spec.UniqueKeys {
+		for _, k := range uk {
+			if strings.EqualFold(k, col) {
+				return nil, fmt.Errorf("cannot drop UNIQUE column %q", col)
+			}
+		}
+	}
+	mt.idxMu.RLock()
+	_, indexed := mt.fieldIdx[col]
+	mt.idxMu.RUnlock()
+	if indexed || strings.EqualFold(mt.spec.AutoIncCol, col) {
+		return nil, fmt.Errorf("cannot drop column %q: it is indexed", col)
+	}
+	if _, err := c.execOnTableTx(name, &UpdateStmt{Table: name, Sets: map[string]string{col: "NULL"},
+		SetNulls: map[string]bool{col: true}}, tx); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev, prevSQL := mt.spec.Columns, mt.spec.SQL
+	mt.spec.Columns = append(append([]ColumnDef{}, prev[:at]...), prev[at+1:]...)
+	mt.spec.SQL = "" // sqlite_master shows the definition rebuilt from the columns
+	if err := c.persistLocked(); err != nil {
+		mt.spec.Columns, mt.spec.SQL = prev, prevSQL
+		return nil, err
+	}
+	mt.idxMu.Lock()
+	delete(mt.colTypes, col)
+	mt.idxMu.Unlock()
+	return &Result{Command: "ALTER TABLE", Affected: 1}, nil
 }

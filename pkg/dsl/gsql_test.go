@@ -214,3 +214,31 @@ func TestGeneralDates(t *testing.T) {
 		strftime('%Y-%m-%d %H:%M', '2026-03-04T05:06:07Z'), date('2026-01-01T01:00:00+09:00'), unixepoch('1970-01-02')`, nil, nil,
 		[][]any{{"2026-12-12", "2026-03-03 00:00:00", 2451545.0, "2026-03-04 05:06", "2025-12-31", int64(86400)}})
 }
+
+func TestAlterColumns(t *testing.T) {
+	cat := gsqlCatalog(t)
+	mustExec(t, cat, `ALTER TABLE scans ADD COLUMN hits INTEGER DEFAULT 0`)
+	// an added column comes back typed, on the fast path too
+	expectRows(t, cat, `SELECT hits FROM scans WHERE id = 1`, nil, nil, [][]any{{int64(0)}})
+	mustExec(t, cat, `UPDATE scans SET hits = 5 WHERE id = 1`)
+	mustExec(t, cat, `ALTER TABLE scans DROP COLUMN hits`)
+	r := mustExec(t, cat, `PRAGMA table_info(scans)`)
+	for _, row := range r.Rows {
+		if row["name"] == "hits" {
+			t.Fatal("dropped column still in table_info")
+		}
+	}
+	expectRows(t, cat, `SELECT * FROM scans WHERE id = 1`, nil, []string{"id", "project_id", "status", "started_at", "n"},
+		[][]any{{int64(1), int64(1), "done", "2026-01-01T10:00:00+09:00", int64(3)}})
+	r = mustExec(t, cat, `SELECT sql FROM sqlite_master WHERE name = 'scans'`)
+	if sql := r.Rows[0]["sql"].(string); strings.Contains(sql, "hits") {
+		t.Fatalf("sqlite_master still lists the column: %s", sql)
+	}
+	mustExec(t, cat, `ALTER TABLE scans ADD COLUMN hits INTEGER`) // added again: starts empty
+	expectRows(t, cat, `SELECT hits FROM scans WHERE id = 1`, nil, nil, [][]any{{nil}})
+	for _, bad := range []string{`ALTER TABLE scans DROP COLUMN id`, `ALTER TABLE scans DROP COLUMN project_id`, `ALTER TABLE scans DROP COLUMN nope`} {
+		if _, err := cat.Exec(bad); err == nil {
+			t.Fatalf("%s: no error", bad)
+		}
+	}
+}
