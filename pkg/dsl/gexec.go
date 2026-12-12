@@ -58,35 +58,52 @@ type glazy struct {
 type glazyEq struct {
 	col   string // stored column name
 	aff   byte
-	other gExpr // the value: constants, outer values or earlier sources only
+	other gExpr   // the value: constants, outer values or earlier sources only
+	list  []gExpr // instead of other: col IN (list)
 }
 
 // lazyProbe returns the rows that may satisfy every equality (callers check the conditions
 // again). ok=false: a value cannot be looked up exactly (a REAL); read the whole table instead.
 func (t *gtable) lazyProbe(env *genv) ([]int32, bool, error) {
 	lz := t.lazy
-	vals := make([]string, len(lz.eqs))
+	vals := make([][]string, len(lz.eqs))
 	for i, q := range lz.eqs {
-		v, err := q.other.eval(env)
-		if err != nil {
-			return nil, false, err
+		exprs := q.list
+		if q.list == nil {
+			exprs = []gExpr{q.other}
 		}
-		switch v.k {
-		case gNull:
-			return nil, true, nil // = NULL matches nothing
-		case gReal:
-			return nil, false, nil
+		for _, x := range exprs {
+			v, err := x.eval(env)
+			if err != nil {
+				return nil, false, err
+			}
+			switch v.k {
+			case gNull:
+				continue // = NULL / IN (NULL) matches nothing
+			case gReal:
+				return nil, false, nil
+			}
+			s, _ := storeText(v, q.aff)
+			vals[i] = append(vals[i], s)
 		}
-		s, _ := storeText(v, q.aff)
-		vals[i] = s
+		if len(vals[i]) == 0 {
+			return nil, true, nil
+		}
 	}
-	key := strings.Join(vals, "\x00")
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = strings.Join(v, "\x01")
+	}
+	key := strings.Join(parts, "\x00")
 	if c, ok := lz.cache[key]; ok {
 		return c, true, nil
 	}
 	var where Expr
 	for i, q := range lz.eqs {
-		var c Expr = &CompareExpr{Col: q.col, Op: "=", Val: vals[i]}
+		var c Expr = &CompareExpr{Col: q.col, Op: "=", Val: vals[i][0]}
+		if q.list != nil {
+			c = &InExpr{Col: q.col, Vals: vals[i]}
+		}
 		if where == nil {
 			where = c
 		} else {
@@ -834,6 +851,22 @@ func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]s
 			cands = append(append([]gExpr{}, onAt[k]...), whereAt[k]...)
 		}
 		for _, c := range cands {
+			if in, ok := c.(*gIn); ok && len(in.x) == 1 && in.sub == nil && !in.not && len(in.list) > 0 {
+				col, ok := in.x[0].(*gCol)
+				if !ok || resolveSource(col, srcs) != k || isRowidName(col.name) {
+					continue
+				}
+				usable := true
+				for _, v := range in.list {
+					_, isCollate := v.(*gCollate)
+					usable = usable && !isCollate && len(subqueriesOf(v)) == 0 && levelOf(v, srcs, items) < k
+				}
+				if usable {
+					j := srcs[k].meta.idx[col.name]
+					eqs = append(eqs, glazyEq{col: col.name, aff: srcs[k].meta.aff[j], list: in.list})
+				}
+				continue
+			}
 			b, ok := c.(*gBin)
 			if !ok || b.op != "=" {
 				continue

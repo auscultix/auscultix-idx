@@ -135,13 +135,17 @@ func (mt *managedTable) planIDs(ex Expr) (map[uint64]struct{}, bool) {
 // selectiveEqLimit is how many rows an equality may give to be used alone (selectiveEq).
 const selectiveEqLimit = 2048
 
-// selectiveEq: of the indexed equalities ANDed in e, one that gives few rows (at most
+// selectiveEq: of the indexed equalities (= or IN) ANDed in e, one that gives few rows (at most
 // selectiveEqLimit), read alone: a superset of e's rows (the others are checked on each row).
 // It spares reading a large equality's rows (ecosystem = 'npm') only to intersect them with a
 // small one (name = 'x'). ok=false when there are fewer than two such equalities or all are large.
 // The caller holds mt.idxMu (read).
 func (mt *managedTable) selectiveEq(e *BinaryExpr) (map[uint64]struct{}, bool) {
-	var eqs []*CompareExpr
+	type eq struct {
+		col  string
+		vals []string
+	}
+	var eqs []eq
 	var walk func(Expr)
 	walk = func(x Expr) {
 		switch t := x.(type) {
@@ -152,7 +156,11 @@ func (mt *managedTable) selectiveEq(e *BinaryExpr) (map[uint64]struct{}, bool) {
 			}
 		case *CompareExpr:
 			if t.Op == "=" && t.ValCol == "" && mt.fieldIdx[strings.ToLower(t.Col)] != nil {
-				eqs = append(eqs, t)
+				eqs = append(eqs, eq{t.Col, []string{t.Val}})
+			}
+		case *InExpr:
+			if !t.Negate && t.Subquery == nil && len(t.Vals) > 0 && mt.fieldIdx[strings.ToLower(t.Col)] != nil {
+				eqs = append(eqs, eq{t.Col, t.Vals})
 			}
 		}
 	}
@@ -170,7 +178,13 @@ func (mt *managedTable) selectiveEq(e *BinaryExpr) (map[uint64]struct{}, bool) {
 			break
 		}
 		out := map[uint64]struct{}{}
-		if mt.fieldIdx[strings.ToLower(q.Col)].lookupEqCap(q.Val, limit, out) {
+		ix, ok := mt.fieldIdx[strings.ToLower(q.col)], true
+		for _, v := range q.vals {
+			if ok = ix.lookupEqCap(v, limit, out); !ok {
+				break
+			}
+		}
+		if ok {
 			best = out
 		}
 	}

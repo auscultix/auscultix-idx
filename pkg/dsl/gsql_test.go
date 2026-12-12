@@ -381,6 +381,8 @@ func TestJoinThroughIndexes(t *testing.T) {
 		WHERE ap.eco = ? AND ap.name = ? ORDER BY v.id`, []any{"npm", "a"}, nil,
 		[][]any{{"C1", "one", int64(0)}, {"C2", "two", int64(1)}})
 	expectRows(t, cat, `SELECT count(*) FROM ap LEFT JOIN v ON v.id = ap.vuln_id WHERE ap.eco = 'npm' AND v.id IS NULL`, nil, nil, [][]any{{int64(1)}})
+	expectRows(t, cat, `SELECT ap.name, v.id FROM ap JOIN v ON v.id = ap.vuln_id WHERE ap.eco = 'npm' AND ap.name IN ('a', 'b') ORDER BY ap.id`, nil, nil,
+		[][]any{{"a", "C1"}, {"a", "C2"}, {"b", "C3"}})
 	// an INTEGER key probed with a number, a text and a REAL (read whole)
 	expectRows(t, cat, `SELECT label FROM ap JOIN n ON n.k = ap.id WHERE ap.vuln_id = 'C3' ORDER BY label`, nil, nil, [][]any{{"z"}})
 	expectRows(t, cat, `SELECT label FROM n WHERE k = '3'`, nil, nil, [][]any{{"z"}})
@@ -472,5 +474,7 @@ func TestSelectiveEquality(t *testing.T) {
 	expectRows(t, cat, `SELECT count(*) FROM ap WHERE eco = 'npm' AND name = 'p5'`, nil, nil, [][]any{{int64(7)}})
 	expectRows(t, cat, `SELECT count(*) FROM ap WHERE name = 'p5' AND eco = 'pypi'`, nil, nil, [][]any{{int64(1)}})
 	expectRows(t, cat, `SELECT count(*) FROM ap WHERE eco = 'npm' AND name = 'none'`, nil, nil, [][]any{{int64(0)}})
+	expectRows(t, cat, `SELECT count(*) FROM ap WHERE eco = 'npm' AND name IN ('p5', 'p6', 'none', NULL)`, nil, nil, [][]any{{int64(14)}})
+	expectRows(t, cat, `SELECT name, count(*) FROM ap WHERE eco = ? AND name IN (?, ?) GROUP BY name ORDER BY name`, []any{"pypi", "p5", "p9"}, nil, [][]any{{"p5", int64(1)}})
 	expectRows(t, cat, `SELECT count(*) FROM ap WHERE eco = 'npm' AND name = 'p5' AND id > 1500`, nil, nil, [][]any{{int64(4)}})
 }
