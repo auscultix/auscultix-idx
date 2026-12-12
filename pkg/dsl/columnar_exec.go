@@ -139,6 +139,9 @@ func tryAggregateColumnar(target Target, s *SelectStmt) ([]map[string]any, bool)
 
 	needList := make([]string, 0, len(neededCols))
 	for c := range neededCols {
+		if isVirtualCol(c) {
+			return nil, false
+		}
 		needList = append(needList, c)
 	}
 	for _, seg := range segs {

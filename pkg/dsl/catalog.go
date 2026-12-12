@@ -33,11 +33,14 @@ type TableSpec struct {
 	Type       string      `json:"type,omitempty"`     // purpose: record, log, analytics, search, kv, timeseries
 	FullText   string      `json:"fulltext,omitempty"` // "all", "none" or a comma list of columns
 	TimeCol    string      `json:"timeCol,omitempty"`  // timeseries
+	Parse      string      `json:"parse,omitempty"`    // format of the payload, for pipelines (raw)
 }
 
 type catalogFile struct {
-	Version int                  `json:"version"`
-	Tables  map[string]TableSpec `json:"tables"`
+	Version   int                  `json:"version"`
+	Tables    map[string]TableSpec `json:"tables"`
+	Formats   []FormatSpec         `json:"formats,omitempty"`
+	Pipelines []PipelineSpec       `json:"pipelines,omitempty"`
 }
 
 type managedTable struct {
@@ -50,6 +53,8 @@ type managedTable struct {
 	uniqueIdx map[string]map[string]uint64
 	dir       string // table folder, for the index snapshot
 	snapGone  bool
+	notifyMu  sync.Mutex
+	notify    chan struct{} // closed when rows are written (see changed)
 }
 
 // Catalog manages multiple named tables, each backed by its own DDL-selected
@@ -59,6 +64,8 @@ type Catalog struct {
 	dir          string
 	lock         *fsutil.Lock
 	tables       map[string]*managedTable
+	formats      map[string]FormatSpec
+	pipes        map[string]*pipeline
 	txLockMu     sync.Mutex
 	activeWriter *TxState
 	// BusyTimeout is how long a write waits for another transaction to finish (default 10s).
@@ -77,10 +84,13 @@ func OpenCatalog(dir string) (*Catalog, error) {
 	fsutil.CleanupTempEntries(dir)
 
 	c := &Catalog{
-		dir:    dir,
-		lock:   lock,
-		tables: map[string]*managedTable{},
+		dir:     dir,
+		lock:    lock,
+		tables:  map[string]*managedTable{},
+		formats: map[string]FormatSpec{},
+		pipes:   map[string]*pipeline{},
 	}
+	var pipeSpecs []PipelineSpec
 
 	catPath := filepath.Join(dir, "catalog.json")
 	if raw, err := os.ReadFile(catPath); err == nil {
@@ -97,6 +107,14 @@ func OpenCatalog(dir string) (*Catalog, error) {
 			}
 			c.tables[strings.ToLower(name)] = mt
 		}
+		for _, f := range cf.Formats {
+			if err := registerFormat(c, f); err != nil {
+				_ = c.Close()
+				return nil, fmt.Errorf("format %s: %w", f.Name, err)
+			}
+			c.formats[f.Name] = f
+		}
+		pipeSpecs = cf.Pipelines
 	} else if !os.IsNotExist(err) {
 		_ = lock.Release()
 		return nil, err
@@ -105,12 +123,29 @@ func OpenCatalog(dir string) (*Catalog, error) {
 		_ = c.Close()
 		return nil, fmt.Errorf("recover commit journal: %w", err)
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ps := range pipeSpecs {
+		if err := c.startPipelineLocked(ps); err != nil {
+			// keep the definition; it shows as failed until fixed or dropped
+			c.pipes[ps.Name] = &pipeline{spec: ps, c: c, stop: func() {}, status: PipelineStatus{Name: ps.Name, State: "error", LastError: err.Error()}}
+		}
+	}
 	return c, nil
 }
 
 func (c *Catalog) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for _, pl := range c.pipes {
+		pl.stop()
+		pl.mu.Lock()
+		pl.status.State = "closed"
+		pl.mu.Unlock()
+	}
+	for name := range c.formats {
+		unregisterFormat(c, name)
+	}
 	_, jerr := os.Stat(c.journalPath())
 	pending := jerr == nil // a commit still to be replayed: the indexes may not match the rows
 	for _, mt := range c.tables {
@@ -192,6 +227,14 @@ func (c *Catalog) persistLocked() error {
 	for name, mt := range c.tables {
 		cf.Tables[name] = mt.spec
 	}
+	for _, f := range c.formats {
+		cf.Formats = append(cf.Formats, f)
+	}
+	sort.Slice(cf.Formats, func(i, j int) bool { return cf.Formats[i].Name < cf.Formats[j].Name })
+	for _, pl := range c.pipes {
+		cf.Pipelines = append(cf.Pipelines, pl.spec)
+	}
+	sort.Slice(cf.Pipelines, func(i, j int) bool { return cf.Pipelines[i].Name < cf.Pipelines[j].Name })
 	raw, err := json.MarshalIndent(cf, "", "  ")
 	if err != nil {
 		return err
@@ -268,6 +311,14 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 			res, execErr = c.execAlterTable(s)
 		case *DropTableStmt:
 			res, execErr = c.execDropTable(s)
+		case *CreateFormatStmt:
+			res, execErr = c.execCreateFormat(s)
+		case *CreatePipelineStmt:
+			res, execErr = c.execCreatePipeline(s)
+		case *DropObjectStmt:
+			res, execErr = c.execDropObject(s)
+		case *ShowObjectsStmt:
+			res, execErr = c.execShowObjects(s)
 		case *ShowTablesStmt:
 			res, execErr = c.execShowTables()
 		case *DescribeTableStmt:
@@ -368,6 +419,16 @@ func (c *Catalog) ExecAllCtxParamsTx(ctx context.Context, sql string, params []a
 }
 
 func normalizeQualCol(col, tblLow, aliasLow string) (string, error) {
+	if isExprCol(col) {
+		return col, nil
+	}
+	if base, path, ok := strings.Cut(col, "->"); ok { // path column: only the base can be qualified
+		b, err := normalizeQualCol(base, tblLow, aliasLow)
+		if err != nil {
+			return "", err
+		}
+		return b + "->" + path, nil
+	}
 	pfx, rest, hasDot := strings.Cut(strings.ToLower(col), ".")
 	if !hasDot {
 		return col, nil
@@ -1212,6 +1273,14 @@ func (c *Catalog) execCreateTable(s *CreateTableStmt) (*Result, error) {
 		Type:       s.Options["type"],
 		FullText:   s.Options["fulltext"],
 		TimeCol:    s.Options["time"],
+		Parse:      s.Options["parse"],
+	}
+	if spec.Parse != "" {
+		if _, ok := c.formats[spec.Parse]; !ok {
+			if _, ok := builtinFormats[spec.Parse]; !ok {
+				return nil, fmt.Errorf("unknown format %q (CREATE FORMAT first)", spec.Parse)
+			}
+		}
 	}
 	if err := applyTableType(&spec, s.Options); err != nil {
 		return nil, err
@@ -1249,6 +1318,11 @@ func (c *Catalog) execDropTable(s *DropTableStmt) (*Result, error) {
 			return &Result{Command: "DROP TABLE", Affected: 0}, nil
 		}
 		return nil, fmt.Errorf("table %q does not exist", name)
+	}
+	for _, pl := range c.pipes {
+		if pl.spec.From == name || pl.spec.Into == name {
+			return nil, fmt.Errorf("table %q is used by pipeline %s (DROP PIPELINE first)", name, pl.spec.Name)
+		}
 	}
 	delete(c.tables, name)
 	if err := c.persistLocked(); err != nil {

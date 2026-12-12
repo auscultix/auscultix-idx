@@ -321,6 +321,7 @@ func (c *Catalog) applyCommitJournal(j *commitJournal, recovering bool) (int, er
 			mt.idxMu.Unlock()
 			return total, err
 		}
+		mt.signal()
 		if ent.NextSeq > mt.spec.NextSeq {
 			mt.spec.NextSeq = ent.NextSeq
 		}
@@ -702,6 +703,7 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 		if serr := mt.target.Sync(); err == nil && serr != nil {
 			return nil, serr
 		}
+		mt.signal()
 	}
 	return res, err
 }
@@ -751,6 +753,9 @@ func (c *Catalog) execInsertRows(mt *managedTable, s *InsertStmt, tx *TxState) (
 			default:
 				fields[col] = vals[i]
 			}
+		}
+		if err := mt.checkPayload(payload); err != nil {
+			return nil, fmt.Errorf("row %d: %w", rIdx+1, err)
 		}
 
 		var prevSeq uint64
@@ -1066,6 +1071,9 @@ func (c *Catalog) execUpdateRows(mt *managedTable, s *UpdateStmt, tx *TxState) (
 					newPayload = nil
 				} else {
 					newPayload = []byte(v)
+					if err := mt.checkPayload(newPayload); err != nil {
+						return nil, err
+					}
 				}
 			default:
 				if isNull {

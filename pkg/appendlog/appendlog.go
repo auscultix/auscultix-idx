@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"auscultix-idx/pkg/fsutil"
 	"auscultix-idx/pkg/posting"
@@ -54,6 +55,7 @@ type Log struct {
 	syncMu    sync.Mutex
 	writeGen  uint64
 	syncedGen uint64
+	durableID atomic.Uint64 // highest record id known to be on disk (or accepted, under sync=never)
 	mu        sync.RWMutex
 	dir       string
 	opts      Options
@@ -200,8 +202,30 @@ func Open(dir string, opts Options) (*Log, error) {
 		return nil, err
 	}
 	l.walF = wf
+	l.markDurable(l.nextSeq - 1)
 	return l, nil
 }
+
+func (l *Log) markDurable(id uint64) {
+	for {
+		cur := l.durableID.Load()
+		if id <= cur || l.durableID.CompareAndSwap(cur, id) {
+			return
+		}
+	}
+}
+
+// LastID is the id of the newest record (0 when empty).
+func (l *Log) LastID() uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.nextSeq - 1
+}
+
+// DurableID is the newest record id that a crash cannot take back: records up to it were
+// synced (or, under sync=never, written). Followers read only up to here, so an id they have
+// processed is never reused for another record after a crash.
+func (l *Log) DurableID() uint64 { return l.durableID.Load() }
 
 func (l *Log) Close() error {
 	l.waitSeal()
@@ -257,14 +281,16 @@ func (l *Log) AppendDeferred(key string, payload []byte, fields map[string]strin
 // continue meanwhile, and concurrent callers share one fsync.
 func (l *Log) Sync() error {
 	if l.opts.SyncPolicy != fsutil.SyncBatch && l.opts.SyncPolicy != fsutil.SyncAlways {
+		l.markDurable(l.LastID())
 		return nil
 	}
 	l.syncMu.Lock()
 	defer l.syncMu.Unlock()
 	l.mu.RLock()
-	f, target := l.walF, l.writeGen
+	f, target, last := l.walF, l.writeGen, l.nextSeq-1
 	l.mu.RUnlock()
 	if f == nil || l.syncedGen >= target {
+		l.markDurable(last)
 		return nil // an fsync that started after these writes has already finished
 	}
 	err := f.Sync()
@@ -273,6 +299,7 @@ func (l *Log) Sync() error {
 	}
 	if err == nil {
 		l.syncedGen = target
+		l.markDurable(last)
 	}
 	return err
 }
@@ -392,6 +419,7 @@ func (l *Log) freezeLocked() (*sealJob, error) {
 		}
 		_ = l.walF.Close()
 		l.walF = nil
+		l.markDurable(l.nextSeq - 1)
 	}
 	l.partSeq++
 	wals := append(l.retryWALs, fmt.Sprintf("append-%06d.wal", l.partSeq))

@@ -17,6 +17,7 @@ type ScalarExpr interface {
 type scalarLit struct {
 	val    string
 	isNull bool
+	isNum  bool
 }
 
 func (e *scalarLit) Eval(segment.Document) (string, bool) { return e.val, e.isNull }
@@ -98,6 +99,9 @@ type scalarFunc struct {
 }
 
 func (e *scalarFunc) Eval(d segment.Document) (string, bool) {
+	if v, isNull, ok := evalJSONFunc(e.name, e.args, d); ok {
+		return v, isNull
+	}
 	switch e.name {
 	case "COALESCE", "IFNULL":
 		for _, a := range e.args {
@@ -233,6 +237,13 @@ var supportedScalarFuncs = map[string]bool{
 	"SUBSTR":    true,
 	"SUBSTRING": true,
 	"LENGTH":    true,
+	"PARSE":     true,
+}
+
+func init() {
+	for f := range jsonFuncs {
+		supportedScalarFuncs[f] = true
+	}
 }
 
 func (p *parser) parseScalarExpr() (ScalarExpr, error) {
@@ -308,10 +319,10 @@ func (p *parser) parseScalarPrimary() (ScalarExpr, error) {
 		if err := p.expectSym(")"); err != nil {
 			return nil, err
 		}
-		return inner, nil
+		return p.parsePathSuffix(inner)
 	}
 	if t.kind == "str" || t.kind == "num" {
-		return &scalarLit{val: t.val}, nil
+		return &scalarLit{val: t.val, isNum: t.kind == "num"}, nil
 	}
 	up := strings.ToUpper(t.val)
 	if up == "NULL" {
@@ -345,7 +356,7 @@ func (p *parser) parseScalarPrimary() (ScalarExpr, error) {
 		if err := p.expectSym(")"); err != nil {
 			return nil, err
 		}
-		return &scalarFunc{name: up, args: args}, nil
+		return p.parsePathSuffix(&scalarFunc{name: up, args: args})
 	}
 	col := strings.ToLower(t.val)
 	if p.peekUpper() == "." {
@@ -356,7 +367,7 @@ func (p *parser) parseScalarPrimary() (ScalarExpr, error) {
 		}
 		col = col + "." + strings.ToLower(ct.val)
 	}
-	return &scalarCol{col: col}, nil
+	return p.parsePathSuffix(&scalarCol{col: col})
 }
 
 func (p *parser) parseCaseExpr() (ScalarExpr, error) {

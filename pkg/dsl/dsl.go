@@ -514,6 +514,9 @@ func docField(d segment.Document, col string) (string, bool) {
 				return v, true
 			}
 		}
+		if v, ok, virtual := virtualField(d, col); virtual {
+			return v, ok
+		}
 		// Fallback to top-level JSON field if payload is JSON
 		if len(d.Payload) > 1 && d.Payload[0] == '{' {
 			var obj map[string]any

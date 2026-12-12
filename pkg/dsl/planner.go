@@ -166,6 +166,9 @@ func selectColumns(s *SelectStmt) ([]string, bool) {
 		case "doc_id":
 			return true
 		}
+		if isVirtualCol(c) {
+			return false
+		}
 		need[c] = true
 		return true
 	}
@@ -204,6 +207,9 @@ func collectWhereCols(ex Expr, out map[string]bool) bool {
 			return false
 		case "doc_id":
 			return true
+		}
+		if isVirtualCol(c) {
+			return false
 		}
 		out[c] = true
 		return true
@@ -249,6 +255,9 @@ func joinColumns(s *SelectStmt, joins []*JoinClause) ([]string, bool) {
 	need := map[string]bool{}
 	add := func(c string) bool {
 		c = strings.ToLower(c)
+		if isVirtualCol(c) {
+			return false
+		}
 		if i := strings.LastIndexByte(c, '.'); i >= 0 {
 			c = c[i+1:]
 		}

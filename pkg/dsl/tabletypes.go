@@ -9,6 +9,10 @@ package dsl
 //	analytics  wide scans and aggregates: mutable, column layout with zone maps, no full-text index
 //	search     free text: mutable, row and full-text index (all text columns, or fulltext='a,b')
 //	kv         key-value: exactly one primary-key column, looked up by that key
+//	document   JSON documents: mutable, rows plus column chunks; every payload must be a JSON object
+//	           or array; read and change parts with payload->>'$.a.b', json_set and json_patch
+//	raw        data exactly as received, in any format (bytes, text, frames): append-only, batched
+//	           fsync; parse='<format>' names the format pipelines and parse() use
 //	timeseries readings over time: append-only, rows plus column chunks (window aggregates read
 //	           columns), a required time column (time='col') that is indexed
 //
@@ -29,6 +33,8 @@ var tableTypes = map[string]struct {
 	"search":     {"mutable", "hybrid", "", "all"},
 	"kv":         {"mutable", "row", "", "none"},
 	"timeseries": {"append_only", "hybrid", "batch", "none"},
+	"document":   {"mutable", "hybrid", "", "none"},
+	"raw":        {"append_only", "row", "batch", "none"},
 }
 
 // applyTableType fills unset storage options from the type and checks the type's rules.
@@ -41,7 +47,7 @@ func applyTableType(spec *TableSpec, opts map[string]string) error {
 	}
 	def, ok := tableTypes[spec.Type]
 	if !ok {
-		return fmt.Errorf("unsupported table type %q (want record, log, analytics, search, kv or timeseries)", spec.Type)
+		return fmt.Errorf("unsupported table type %q (want record, log, analytics, search, kv, timeseries, document or raw)", spec.Type)
 	}
 	if opts["mode"] == "" && opts["engine"] == "" {
 		spec.Mode = def.mode
@@ -134,4 +140,20 @@ func (mt *managedTable) checkNotNull(fields map[string]string) error {
 		}
 	}
 	return nil
+}
+
+// checkPayload enforces a document table's rule: the payload is a JSON object or array.
+func (mt *managedTable) checkPayload(p []byte) error {
+	if mt.spec.Type != "document" || p == nil {
+		return nil
+	}
+	v, ok := decodeJSON(string(p))
+	if !ok {
+		return fmt.Errorf("a document table needs a JSON payload")
+	}
+	switch v.(type) {
+	case map[string]any, []any:
+		return nil
+	}
+	return fmt.Errorf("a document table needs a JSON object or array as payload")
 }

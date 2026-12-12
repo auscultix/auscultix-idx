@@ -50,8 +50,18 @@ func lex(s string) ([]token, error) {
 			out = append(out, token{kind: "str", val: b.String()})
 			continue
 		}
+		if strings.HasPrefix(s[i:], "->>") {
+			out = append(out, token{kind: "sym", val: "->>"})
+			i += 3
+			continue
+		}
 		if i+1 < len(s) {
 			two := s[i : i+2]
+			if two == "->" {
+				out = append(out, token{kind: "sym", val: two})
+				i += 2
+				continue
+			}
 			if two == "<=" || two == ">=" || two == "!=" || two == "<>" || two == "||" {
 				out = append(out, token{kind: "sym", val: two})
 				i += 2
@@ -100,7 +110,7 @@ func lex(s string) ([]token, error) {
 		}
 		if unicode.IsLetter(rune(ch)) || ch == '_' {
 			start := i
-			for i < len(s) && (unicode.IsLetter(rune(s[i])) || unicode.IsDigit(rune(s[i])) || s[i] == '_' || s[i] == '-' || s[i] == ':') {
+			for i < len(s) && (unicode.IsLetter(rune(s[i])) || unicode.IsDigit(rune(s[i])) || s[i] == '_' || (s[i] == '-' && !strings.HasPrefix(s[i:], "->")) || s[i] == ':') {
 				i++
 			}
 			out = append(out, token{kind: "ident", val: s[start:i]})
@@ -438,15 +448,34 @@ func (p *parser) parseOne() (any, error) {
 	case "DELETE":
 		return p.parseDelete()
 	case "CREATE":
-		if p.pos+1 < len(p.toks) && strings.ToUpper(p.toks[p.pos+1].val) == "INDEX" {
-			return p.parseCreateIndex()
+		if p.pos+1 < len(p.toks) {
+			switch strings.ToUpper(p.toks[p.pos+1].val) {
+			case "INDEX":
+				return p.parseCreateIndex()
+			case "FORMAT":
+				return p.parseCreateFormat()
+			case "PIPELINE":
+				return p.parseCreatePipeline()
+			}
 		}
 		return p.parseCreateTable()
 	case "ALTER":
 		return p.parseAlterTable()
 	case "DROP":
+		if p.pos+1 < len(p.toks) {
+			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMAT" || k == "PIPELINE" {
+				return p.parseDropObject()
+			}
+		}
 		return p.parseDropTable()
 	case "SHOW":
+		if p.pos+1 < len(p.toks) {
+			if k := strings.ToUpper(p.toks[p.pos+1].val); k == "FORMATS" || k == "PIPELINES" {
+				p.next()
+				p.next()
+				return &ShowObjectsStmt{Kind: k}, nil
+			}
+		}
 		return p.parseShow()
 	case "DESCRIBE", "DESC":
 		return p.parseDescribe()
@@ -690,7 +719,7 @@ func applyTableOption(st *CreateTableStmt, key, val string) error {
 	switch k {
 	case "type", "purpose":
 		st.Options["type"] = v
-	case "fulltext", "time":
+	case "fulltext", "time", "parse":
 	case "mode":
 		switch v {
 		case "mutable", "rw", "read_write":
@@ -896,8 +925,11 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			if p.matchUpper(",") {
 				continue
 			}
-			t, _ := p.next()
-			st.GroupBy = append(st.GroupBy, strings.ToLower(t.val))
+			g, err := p.parseColRef()
+			if err != nil {
+				return nil, err
+			}
+			st.GroupBy = append(st.GroupBy, g)
 		}
 	}
 	if p.matchUpper("HAVING") {
@@ -919,7 +951,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			if p.matchUpper(",") {
 				continue
 			}
-			colTok, err := p.parseQualifiedIdent()
+			colTok, err := p.parseColRef()
 			if err != nil {
 				return nil, err
 			}
@@ -1027,18 +1059,16 @@ func (p *parser) parseSelectItem() (SelectItem, error) {
 		if upper == "COUNT" && p.matchUpper("DISTINCT") {
 			distinct = true
 		}
-		argTok, ok := p.next()
-		if !ok {
-			return SelectItem{}, fmt.Errorf("expected column inside %s(...)", upper)
-		}
-		col := strings.ToLower(argTok.val)
-		if p.peekUpper() == "." {
+		var col string
+		if p.peekUpper() == "*" {
 			p.next()
-			ct, ok := p.next()
-			if !ok || ct.kind == "sym" {
-				return SelectItem{}, fmt.Errorf("expected column name after '.'")
+			col = "*"
+		} else {
+			c, err := p.parseColRef()
+			if err != nil {
+				return SelectItem{}, fmt.Errorf("expected column inside %s(...)", upper)
 			}
-			col = col + "." + strings.ToLower(ct.val)
+			col = c
 		}
 		if err := p.expectSym(")"); err != nil {
 			return SelectItem{}, err
@@ -1262,11 +1292,15 @@ func (p *parser) parseCreateIndex() (*CreateIndexStmt, error) {
 		return nil, fmt.Errorf("expected table name in CREATE INDEX")
 	}
 	st.Table = strings.ToLower(tblTok.val)
-	cols, err := p.parseParenIdentList()
-	if err != nil || len(cols) != 1 {
-		return nil, fmt.Errorf("CREATE INDEX expects single column (col)")
+	if err := p.expectSym("("); err != nil {
+		return nil, err
 	}
-	st.Column = cols[0]
+	col, err := p.parseColRef()
+	if err != nil || p.peekUpper() != ")" {
+		return nil, fmt.Errorf("CREATE INDEX expects a single column, path or expression (col)")
+	}
+	p.next()
+	st.Column = col
 	return st, nil
 }
 
@@ -1388,7 +1422,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 		}
 		return ex, nil
 	}
-	col, err := p.parseQualifiedIdent()
+	col, err := p.parseColRef()
 	if err != nil {
 		return nil, err
 	}
