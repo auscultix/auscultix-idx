@@ -43,8 +43,10 @@ type managedTable struct {
 	close     func() error
 	idxMu     sync.RWMutex
 	colTypes  map[string]string
-	fieldIdx  map[string]map[string]map[uint64]bool
+	fieldIdx  map[string]*colIndex
 	uniqueIdx map[string]map[string]uint64
+	dir       string // table folder, for the index snapshot
+	snapGone  bool
 }
 
 // Catalog manages multiple named tables, each backed by its own DDL-selected
@@ -104,7 +106,13 @@ func OpenCatalog(dir string) (*Catalog, error) {
 func (c *Catalog) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	_, jerr := os.Stat(c.journalPath())
+	pending := jerr == nil // a commit still to be replayed: the indexes may not match the rows
 	for _, mt := range c.tables {
+		if pending && mt.dir != "" {
+			_ = os.Remove(filepath.Join(mt.dir, snapName))
+			mt.dir = ""
+		}
 		if mt.close != nil {
 			_ = mt.close()
 		}
@@ -137,8 +145,9 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 		mt := &managedTable{
 			spec:   spec,
 			target: MutableTarget{S: st},
-			close:  st.Close,
+			dir:    tblDir,
 		}
+		mt.close = func() error { _ = mt.saveSnapshot(); return st.Close() }
 		if err := mt.initIndexes(); err != nil {
 			_ = st.Close()
 			return nil, err
@@ -155,8 +164,9 @@ func (c *Catalog) openTableDir(spec TableSpec) (*managedTable, error) {
 		mt := &managedTable{
 			spec:   spec,
 			target: AppendTarget{L: lg},
-			close:  lg.Close,
+			dir:    tblDir,
 		}
+		mt.close = func() error { _ = mt.saveSnapshot(); return lg.Close() }
 		if err := mt.initIndexes(); err != nil {
 			_ = lg.Close()
 			return nil, err
@@ -812,6 +822,10 @@ func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, err
 				leftDocs = append(leftDocs, ld)
 			}
 		}
+	} else if drove, ok, derr := c.driveLeftFromRight(s, joins, rightMTs, leftMT, leftAlias); derr != nil {
+		return nil, derr
+	} else if ok {
+		leftDocs = drove
 	} else {
 		leftDocs, err = leftMT.target.AllDocs()
 		if err != nil {
@@ -886,8 +900,41 @@ func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, err
 
 		// Push down single-table ON predicates (and secondary index lookups) to the right table before building hash index.
 		rightFilter := extractTableFilter(jc.On, rightAlias, jc.Table, false, nil)
+		if jc.Type != "LEFT" {
+			// for an inner join a WHERE condition on the right table can be applied before joining
+			if w := extractTableFilter(s.Where, rightAlias, jc.Table, false, nil); w != nil {
+				if rightFilter == nil {
+					rightFilter = w
+				} else {
+					rightFilter = &BinaryExpr{Op: "AND", Left: rightFilter, Right: w}
+				}
+			}
+		}
+		lk, rk := joinKeys(jc, rightAlias)
 		var rightDocs []segment.Document
-		if rightFilter != nil {
+		var probed bool
+		if rightFilter == nil && rk != "" && len(joined) <= 50000 {
+			// look up only the right rows whose join column matches a left row
+			vals := map[string]struct{}{}
+			for _, ld := range joined {
+				if v := docFieldStr(ld, lk); v != "" {
+					vals[v] = struct{}{}
+				}
+			}
+			list := make([]string, 0, len(vals))
+			for v := range vals {
+				list = append(list, v)
+			}
+			docs, ok, perr := rightMT.lookupValues(rk, list)
+			if perr != nil {
+				return nil, perr
+			}
+			if ok {
+				rightDocs, probed = docs, true
+			}
+		}
+		if probed {
+		} else if rightFilter != nil {
 			cands, cerr := fetchTableCandidates(rightMT, rightFilter)
 			if cerr != nil {
 				return nil, cerr
@@ -1032,6 +1079,89 @@ func (c *Catalog) execSelectWithJoinTx(s *SelectStmt, tx *TxState) (*Result, err
 		Count:   len(rows),
 		Rows:    rows,
 	}, nil
+}
+
+// joinKeys returns the left and right columns of the join's equality condition (right one without its alias).
+func joinKeys(jc *JoinClause, rightAlias string) (leftKey, rightKey string) {
+	if jc.LeftCol == "" || jc.RightCol == "" {
+		return "", ""
+	}
+	strip := func(col string) string {
+		col = strings.ToLower(col)
+		if i := strings.IndexByte(col, '.'); i >= 0 {
+			return col[i+1:]
+		}
+		return col
+	}
+	isRight := func(col string) bool {
+		cl := strings.ToLower(col)
+		return strings.HasPrefix(cl, rightAlias+".") || strings.HasPrefix(cl, strings.ToLower(jc.Table)+".")
+	}
+	if isRight(jc.RightCol) {
+		return jc.LeftCol, strip(jc.RightCol)
+	}
+	if isRight(jc.LeftCol) {
+		return jc.RightCol, strip(jc.LeftCol)
+	}
+	return jc.LeftCol, strip(jc.RightCol)
+}
+
+// driveLeftFromRight: when only the first (inner) joined table is filtered, find its rows first
+// and fetch the left rows through the index on the left join column.
+func (c *Catalog) driveLeftFromRight(s *SelectStmt, joins []*JoinClause, rightMTs []*managedTable, leftMT *managedTable, leftAlias string) ([]segment.Document, bool, error) {
+	if len(joins) == 0 || joins[0].Type == "LEFT" {
+		return nil, false, nil
+	}
+	jc, rmt := joins[0], rightMTs[0]
+	rightAlias := jc.Alias
+	if rightAlias == "" {
+		rightAlias = strings.ToLower(jc.Table)
+	}
+	lk, rk := joinKeys(jc, rightAlias)
+	if lk == "" || rk == "" {
+		return nil, false, nil
+	}
+	lkl := strings.ToLower(lk)
+	for _, p := range []string{leftAlias + ".", strings.ToLower(s.Table) + "."} {
+		lkl = strings.TrimPrefix(lkl, p)
+	}
+	if strings.Contains(lkl, ".") {
+		return nil, false, nil
+	}
+	leftMT.idxMu.RLock()
+	_, indexed := leftMT.fieldIdx[lkl]
+	leftMT.idxMu.RUnlock()
+	if !indexed {
+		return nil, false, nil
+	}
+	f := extractTableFilter(s.Where, rightAlias, jc.Table, false, nil)
+	if on := extractTableFilter(jc.On, rightAlias, jc.Table, false, nil); on != nil {
+		if f == nil {
+			f = on
+		} else {
+			f = &BinaryExpr{Op: "AND", Left: f, Right: on}
+		}
+	}
+	if f == nil {
+		return nil, false, nil
+	}
+	rdocs, ok, err := rmt.indexedCandidates(f)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	vals := map[string]struct{}{}
+	for _, d := range rdocs {
+		if evalExpr(d, f) {
+			if v := docFieldStr(d, rk); v != "" {
+				vals[v] = struct{}{}
+			}
+		}
+	}
+	list := make([]string, 0, len(vals))
+	for v := range vals {
+		list = append(list, v)
+	}
+	return leftMT.lookupValues(lkl, list)
 }
 
 func docFieldStr(d segment.Document, col string) string {

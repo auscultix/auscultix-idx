@@ -490,29 +490,22 @@ func (mt *managedTable) initIndexes() error {
 	for _, col := range mt.spec.Columns {
 		mt.colTypes[strings.ToLower(col.Name)] = strings.ToUpper(col.Type)
 	}
-	mt.fieldIdx = map[string]map[string]map[uint64]bool{}
+	mt.fieldIdx = map[string]*colIndex{}
 	mt.uniqueIdx = map[string]map[string]uint64{}
 
-	for _, col := range mt.spec.Indexes {
-		mt.fieldIdx[strings.ToLower(col)] = map[string]map[uint64]bool{}
-	}
-	if len(mt.spec.PrimaryKey) == 1 {
-		c := strings.ToLower(mt.spec.PrimaryKey[0])
-		if _, ok := mt.fieldIdx[c]; !ok {
-			mt.fieldIdx[c] = map[string]map[uint64]bool{}
-		}
-	}
-	for _, uk := range mt.spec.UniqueKeys {
-		if len(uk) == 1 {
-			c := strings.ToLower(uk[0])
-			if _, ok := mt.fieldIdx[c]; !ok {
-				mt.fieldIdx[c] = map[string]map[uint64]bool{}
-			}
-		}
+	for _, col := range mt.indexedColumns() {
+		mt.fieldIdx[col] = newColIndex()
 	}
 	for _, ck := range mt.constraintListLocked() {
 		mt.uniqueIdx[ck.id] = map[string]uint64{}
 	}
+	if mt.loadSnapshotLocked() {
+		if mt.spec.AutoIncCol != "" && mt.spec.NextSeq == 0 {
+			mt.spec.NextSeq = 1
+		}
+		return nil
+	}
+	mt.dropSnapshotLocked()
 
 	docs, err := mt.target.AllDocs()
 	if err != nil {
@@ -530,6 +523,9 @@ func (mt *managedTable) initIndexes() error {
 	}
 	if mt.spec.AutoIncCol != "" && mt.spec.NextSeq == 0 {
 		mt.spec.NextSeq = 1
+	}
+	for _, ix := range mt.fieldIdx {
+		ix.fold()
 	}
 	return nil
 }
@@ -571,14 +567,10 @@ func compositeKeyValue(cols []string, doc segment.Document) (string, bool) {
 }
 
 func (mt *managedTable) indexDocLocked(d segment.Document) {
-	for col, valMap := range mt.fieldIdx {
+	mt.dropSnapshotLocked()
+	for col, ix := range mt.fieldIdx {
 		if v, ok := docField(d, col); ok {
-			set := valMap[v]
-			if set == nil {
-				set = map[uint64]bool{}
-				valMap[v] = set
-			}
-			set[d.ID] = true
+			ix.put(d.ID, v)
 		}
 	}
 	for _, ck := range mt.constraintListLocked() {
@@ -592,15 +584,9 @@ func (mt *managedTable) indexDocLocked(d segment.Document) {
 }
 
 func (mt *managedTable) unindexDocLocked(d segment.Document) {
-	for col, valMap := range mt.fieldIdx {
-		if v, ok := docField(d, col); ok {
-			if set := valMap[v]; set != nil {
-				delete(set, d.ID)
-				if len(set) == 0 {
-					delete(valMap, v)
-				}
-			}
-		}
+	mt.dropSnapshotLocked()
+	for _, ix := range mt.fieldIdx {
+		ix.remove(d.ID)
 	}
 	for _, ck := range mt.constraintListLocked() {
 		if kv, ok := compositeKeyValue(ck.cols, d); ok {
@@ -954,26 +940,10 @@ func (c *Catalog) execInsertTable(mt *managedTable, s *InsertStmt, tx *TxState) 
 	}, nil
 }
 
+// fetchTableCandidates returns a superset of the rows matching where, using the secondary indexes when it can.
 func fetchTableCandidates(mt *managedTable, where Expr) ([]segment.Document, error) {
-	if ce, ok := where.(*CompareExpr); ok && ce.Op == "=" {
-		mt.idxMu.RLock()
-		valMap, indexed := mt.fieldIdx[ce.Col]
-		var ids []uint64
-		if indexed {
-			for id := range valMap[ce.Val] {
-				ids = append(ids, id)
-			}
-		}
-		mt.idxMu.RUnlock()
-		if indexed {
-			docs := make([]segment.Document, 0, len(ids))
-			for _, id := range ids {
-				if d, found, err := mt.target.Get(id); err == nil && found && d != nil {
-					docs = append(docs, *d)
-				}
-			}
-			return docs, nil
-		}
+	if docs, ok, err := mt.indexedCandidates(where); ok || err != nil {
+		return docs, err
 	}
 	return fetchCandidates(mt.target, where)
 }
@@ -991,11 +961,7 @@ func (c *Catalog) execUpdateTable(mt *managedTable, s *UpdateStmt, tx *TxState) 
 	stagedMode := tx != nil && tx.IsActive()
 	var cands []segment.Document
 	var err error
-	if stagedMode {
-		cands, err = mt.target.AllDocs()
-	} else {
-		cands, err = fetchTableCandidates(mt, s.Where)
-	}
+	cands, err = fetchTableCandidates(mt, s.Where)
 	if err != nil {
 		return nil, err
 	}
@@ -1099,11 +1065,7 @@ func (c *Catalog) execDeleteTable(mt *managedTable, s *DeleteStmt, tx *TxState) 
 	stagedMode := tx != nil && tx.IsActive()
 	var cands []segment.Document
 	var err error
-	if stagedMode {
-		cands, err = mt.target.AllDocs()
-	} else {
-		cands, err = fetchTableCandidates(mt, s.Where)
-	}
+	cands, err = fetchTableCandidates(mt, s.Where)
 	if err != nil {
 		return nil, err
 	}
@@ -1157,43 +1119,32 @@ func (c *Catalog) execSelectTableTx(mt *managedTable, s *SelectStmt, tx *TxState
 
 	mt.idxMu.RLock()
 	colTypes := mt.colTypes
+	mt.idxMu.RUnlock()
 	if hasStage {
-		mt.idxMu.RUnlock()
-		all, err := mt.target.AllDocs()
+		cands, err := fetchTableCandidates(mt, s.Where)
 		if err != nil {
 			return nil, err
 		}
-		all = tx.overlayDocs(mt.spec.Name, all, nil)
+		cands = tx.overlayDocs(mt.spec.Name, cands, s.Where)
 		var matched []segment.Document
-		for _, d := range all {
+		for _, d := range cands {
 			if s.Where == nil || evalExpr(d, s.Where) {
 				matched = append(matched, d)
 			}
 		}
 		return projectAndShapeSelect(matched, s, colTypes), nil
 	}
-
-	// P0-7: Exact-value secondary index lookup for `col = 'val'` when indexed
-	if ce, ok := s.Where.(*CompareExpr); ok && ce.Op == "=" {
-		if valMap, indexed := mt.fieldIdx[ce.Col]; indexed {
-			idSet := valMap[ce.Val]
-			ids := make([]uint64, 0, len(idSet))
-			for id := range idSet {
-				ids = append(ids, id)
+	if docs, ok, err := mt.indexedCandidates(s.Where); err != nil {
+		return nil, err
+	} else if ok {
+		matched := docs[:0]
+		for _, d := range docs {
+			if evalExpr(d, s.Where) {
+				matched = append(matched, d)
 			}
-			mt.idxMu.RUnlock()
-
-			docs := make([]segment.Document, 0, len(ids))
-			for _, id := range ids {
-				if d, found, err := mt.target.Get(id); err == nil && found && d != nil {
-					docs = append(docs, *d)
-				}
-			}
-			return projectAndShapeSelect(docs, s, colTypes), nil
 		}
+		return projectAndShapeSelect(matched, s, colTypes), nil
 	}
-	mt.idxMu.RUnlock()
-
 	return execSelectWithTypes(mt.target, s, colTypes)
 }
 

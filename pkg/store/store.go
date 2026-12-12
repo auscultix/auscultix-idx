@@ -1080,3 +1080,52 @@ func (s *Store) replayWAL(walPath string) error {
 	}
 	return nil
 }
+
+// GetMany returns the live documents among ids, in ascending ID order, reading each compressed block once.
+func (s *Store) GetMany(ids []uint64) ([]segment.Document, error) {
+	s.mu.RLock()
+	out := make([]segment.Document, 0, len(ids))
+	var need []uint64
+	for _, id := range ids {
+		if s.memDead[id] {
+			continue
+		}
+		if d, ok := s.memDocs[id]; ok {
+			out = append(out, d)
+		} else {
+			need = append(need, id)
+		}
+	}
+	segs := make([]*segment.Reader, 0, len(s.segments))
+	for _, seg := range s.segments {
+		if seg.Acquire() {
+			segs = append(segs, seg)
+		}
+	}
+	s.mu.RUnlock()
+	defer func() {
+		for _, seg := range segs {
+			seg.Release()
+		}
+	}()
+	for i := len(segs) - 1; i >= 0 && len(need) > 0; i-- {
+		batch, err := segs[i].GetDocsBatch(need)
+		if err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		rem := need[:0]
+		for _, id := range need {
+			if d, ok := batch[id]; ok {
+				out = append(out, *d)
+			} else {
+				rem = append(rem, id)
+			}
+		}
+		need = rem
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}

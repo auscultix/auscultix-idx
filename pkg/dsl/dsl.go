@@ -38,6 +38,7 @@ type Target interface {
 	DeleteByKey(key string) error
 	Search(query string, limit int, loadPayload bool) ([]store.SearchHit, error)
 	AllDocs() ([]segment.Document, error)
+	GetMany(ids []uint64) ([]segment.Document, error)
 	SegmentsSnapshot() ([]*segment.Reader, int)
 	Flush() error
 	Compact() error
@@ -60,12 +61,15 @@ func (m MutableTarget) DeleteByKey(k string) error { return m.S.DeleteByKey(k) }
 func (m MutableTarget) Search(q string, l int, p bool) ([]store.SearchHit, error) {
 	return m.S.Search(q, l, p)
 }
-func (m MutableTarget) AllDocs() ([]segment.Document, error)       { return m.S.AllDocs() }
+func (m MutableTarget) AllDocs() ([]segment.Document, error) { return m.S.AllDocs() }
+func (m MutableTarget) GetMany(ids []uint64) ([]segment.Document, error) {
+	return m.S.GetMany(ids)
+}
 func (m MutableTarget) SegmentsSnapshot() ([]*segment.Reader, int) { return m.S.SegmentsSnapshot() }
 func (m MutableTarget) Flush() error                               { return m.S.Flush() }
 func (m MutableTarget) Compact() error                             { return m.S.Compact() }
-func (m MutableTarget) Verify() (bool, error)                { return true, nil }
-func (m MutableTarget) Stats() store.Stats                   { return m.S.Stats() }
+func (m MutableTarget) Verify() (bool, error)                      { return true, nil }
+func (m MutableTarget) Stats() store.Stats                         { return m.S.Stats() }
 
 type AppendTarget struct{ L *appendlog.Log }
 
@@ -86,12 +90,15 @@ func (a AppendTarget) DeleteByKey(k string) error {
 func (a AppendTarget) Search(q string, l int, p bool) ([]store.SearchHit, error) {
 	return a.L.Search(q, l, p)
 }
-func (a AppendTarget) AllDocs() ([]segment.Document, error)       { return a.L.AllDocs() }
+func (a AppendTarget) AllDocs() ([]segment.Document, error) { return a.L.AllDocs() }
+func (a AppendTarget) GetMany(ids []uint64) ([]segment.Document, error) {
+	return a.L.GetMany(ids)
+}
 func (a AppendTarget) SegmentsSnapshot() ([]*segment.Reader, int) { return a.L.SegmentsSnapshot() }
 func (a AppendTarget) Flush() error                               { return a.L.Seal() }
 func (a AppendTarget) Compact() error                             { return a.L.Seal() }
-func (a AppendTarget) Verify() (bool, error)                { return a.L.VerifyIntegrity() }
-func (a AppendTarget) Stats() store.Stats                   { return a.L.Stats() }
+func (a AppendTarget) Verify() (bool, error)                      { return a.L.VerifyIntegrity() }
+func (a AppendTarget) Stats() store.Stats                         { return a.L.Stats() }
 
 // Exec parses and executes a single SQL statement against target.
 func Exec(target Target, sql string) (*Result, error) {

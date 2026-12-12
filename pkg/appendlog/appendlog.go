@@ -664,3 +664,21 @@ func hashPartDir(partDir, prevHash string) (string, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
+
+// GetMany returns the documents among ids, in ascending ID order.
+func (l *Log) GetMany(ids []uint64) ([]segment.Document, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]segment.Document, 0, len(ids))
+	for _, id := range ids {
+		d, ok, err := l.getLocked(id)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, *d)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
