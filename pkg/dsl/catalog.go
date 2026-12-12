@@ -819,8 +819,8 @@ func (c *Catalog) execAlterTable(s *AlterTableStmt) (*Result, error) {
 	mt.colTypes[strings.ToLower(s.Column.Name)] = strings.ToUpper(s.Column.Type) // results typed like the other columns
 	mt.idxMu.Unlock()
 	prevSQL := mt.spec.SQL
-	if i := strings.LastIndex(prevSQL, ")"); i > 0 && s.ColSQL != "" { // as SQLite does
-		mt.spec.SQL = strings.TrimRight(prevSQL[:i], " \t\r\n") + ", " + s.ColSQL + prevSQL[i:]
+	if s.ColSQL != "" {
+		mt.spec.SQL = addColumnSQL(prevSQL, s.ColSQL)
 	}
 	if err := c.persistLocked(); err != nil {
 		mt.spec.Columns = mt.spec.Columns[:len(mt.spec.Columns)-1]
@@ -1683,4 +1683,87 @@ func (c *Catalog) execDropColumn(s *AlterTableStmt, tx *TxState) (*Result, error
 	delete(mt.colTypes, col)
 	mt.idxMu.Unlock()
 	return &Result{Command: "ALTER TABLE", Affected: 1}, nil
+}
+
+// addColumnSQL puts a column definition into CREATE TABLE text where SQLite does: after the
+// last column, before table constraints (PRIMARY KEY (...), UNIQUE, FOREIGN KEY, CHECK).
+func addColumnSQL(sql, col string) string {
+	depth, insertAt, end := 0, -1, -1
+	isConstraint := func(from int) bool {
+		rest := strings.ToUpper(strings.TrimLeft(stripLeadingComments(sql[from:]), " \t\r\n"))
+		for _, kw := range []string{"PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "CONSTRAINT"} {
+			if strings.HasPrefix(rest, kw) && (len(rest) == len(kw) || !isIdentByte(rest[len(kw)])) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(sql) && end < 0; i++ {
+		switch ch := sql[i]; {
+		case ch == '\'':
+			for i++; i < len(sql) && !(sql[i] == '\'' && (i+1 >= len(sql) || sql[i+1] != '\'')); i++ {
+				if sql[i] == '\'' {
+					i++
+				}
+			}
+		case ch == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+		case ch == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			if j := strings.Index(sql[i+2:], "*/"); j >= 0 {
+				i += j + 3
+			} else {
+				i = len(sql)
+			}
+		case ch == '(':
+			depth++
+		case ch == ')':
+			depth--
+			if depth == 0 {
+				end = i
+			}
+		case ch == ',' && depth == 1:
+			if insertAt < 0 && isConstraint(i+1) {
+				insertAt = i // before ", PRIMARY KEY (...)"
+			}
+		}
+	}
+	if end < 0 {
+		return sql
+	}
+	if insertAt >= 0 {
+		return sql[:insertAt] + ", " + col + sql[insertAt:]
+	}
+	head := strings.TrimRight(sql[:end], " \t\r\n")
+	sep := ", "
+	if nl := strings.LastIndex(head, "\n"); strings.Contains(head[nl+1:], "--") {
+		sep = "\n, " // the last line ends in a comment: start the new column on its own line
+	}
+	return head + sep + col + sql[end:]
+}
+
+func stripLeadingComments(s string) string {
+	for {
+		t := strings.TrimLeft(s, " \t\r\n")
+		switch {
+		case strings.HasPrefix(t, "--"):
+			if j := strings.IndexByte(t, '\n'); j >= 0 {
+				s = t[j+1:]
+				continue
+			}
+			return ""
+		case strings.HasPrefix(t, "/*"):
+			if j := strings.Index(t, "*/"); j >= 0 {
+				s = t[j+2:]
+				continue
+			}
+			return ""
+		}
+		return t
+	}
+}
+
+func isIdentByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }

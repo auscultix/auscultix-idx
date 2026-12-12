@@ -236,6 +236,23 @@ func TestAlterColumns(t *testing.T) {
 	}
 	mustExec(t, cat, `ALTER TABLE scans ADD COLUMN hits INTEGER`) // added again: starts empty
 	expectRows(t, cat, `SELECT hits FROM scans WHERE id = 1`, nil, nil, [][]any{{nil}})
+	// a comment on the last column line: the added column must not end up inside it
+	mustExec(t, cat, "CREATE TABLE notes (id INTEGER PRIMARY KEY,\n  body TEXT  -- free text, may be long\n)")
+	mustExec(t, cat, `ALTER TABLE notes ADD COLUMN at TEXT DEFAULT ''`)
+	r = mustExec(t, cat, `SELECT sql FROM sqlite_master WHERE name = 'notes'`)
+	if sql := r.Rows[0]["sql"].(string); !strings.HasSuffix(sql, "long\n, at TEXT DEFAULT '')") {
+		t.Fatalf("sqlite_master: %q", sql)
+	}
+	// after the last column, before table constraints, as SQLite writes it
+	for _, c := range [][3]string{
+		{"CREATE TABLE a (x INT, y TEXT, PRIMARY KEY (x, y))", "z TEXT", "CREATE TABLE a (x INT, y TEXT, z TEXT, PRIMARY KEY (x, y))"},
+		{"CREATE TABLE a (x INT, -- note, (x)\n  UNIQUE (x))", "z TEXT", "CREATE TABLE a (x INT, z TEXT, -- note, (x)\n  UNIQUE (x))"},
+		{"CREATE TABLE a (x TEXT DEFAULT 'a,b', y INT)", "z INT", "CREATE TABLE a (x TEXT DEFAULT 'a,b', y INT, z INT)"},
+	} {
+		if got := addColumnSQL(c[0], c[1]); got != c[2] {
+			t.Fatalf("addColumnSQL(%q) = %q", c[0], got)
+		}
+	}
 	for _, bad := range []string{`ALTER TABLE scans DROP COLUMN id`, `ALTER TABLE scans DROP COLUMN project_id`, `ALTER TABLE scans DROP COLUMN nope`} {
 		if _, err := cat.Exec(bad); err == nil {
 			t.Fatalf("%s: no error", bad)
