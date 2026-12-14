@@ -65,7 +65,27 @@ func TestStreamRequests(t *testing.T) {
 	if m := call(map[string]any{"what": "meta", "meta": "tally"})["meta"].(map[string]any); m["row_n"].(float64) != 30 {
 		t.Fatalf("meta %v", m)
 	}
-	b, _ := json.Marshal(map[string]any{"what": "rows", "dir": t.TempDir()})
+	// a query, and counting over folders (the same folder twice under two names is not allowed: one name each)
+	if r := call(map[string]any{"what": "rows", "query": "name:read and v >= 10", "limit": 100})["rows"].([]any); len(r) != 10 {
+		t.Fatalf("query: %d", len(r))
+	}
+	b, _ := json.Marshal(map[string]any{"what": "rows", "dir": dir, "query": "v >"})
+	var bad map[string]any
+	json.Unmarshal(c.dispatchStream(b), &bad)
+	if bad["ok"] == true {
+		t.Fatal("a wrong query was taken")
+	}
+	ag := call(map[string]any{"what": "agg", "dirs": []string{dir}, "agg": map[string]any{"any_table": true, "query": "v < 20",
+		"buckets": []any{map[string]any{"kind": "terms", "field": "name", "size": 5}}, "metrics": []any{map[string]any{"kind": "sum", "field": "v"}}}})
+	if ag["n"].(float64) != 20 || len(ag["buckets"].([]any)) != 2 || ag["state"] == "" {
+		t.Fatalf("agg %v", ag)
+	}
+	again := call(map[string]any{"what": "agg", "dirs": []string{dir}, "state": ag["state"], "agg": map[string]any{"any_table": true, "query": "v < 20",
+		"buckets": []any{map[string]any{"kind": "terms", "field": "name", "size": 5}}, "metrics": []any{map[string]any{"kind": "sum", "field": "v"}}}})
+	if again["resumed"] != true || again["scanned"].(float64) != 0 || again["v"].([]any)[0].(float64) != 190 {
+		t.Fatalf("agg again %v", again)
+	}
+	b, _ = json.Marshal(map[string]any{"what": "rows", "dir": t.TempDir()})
 	var out map[string]any
 	json.Unmarshal(c.dispatchStream(b), &out)
 	if out["ok"] == true {

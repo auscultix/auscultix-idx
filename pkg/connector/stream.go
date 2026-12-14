@@ -35,6 +35,12 @@ type streamReq struct {
 	Limit    int      `json:"limit,omitempty"`
 	Table    string   `json:"table,omitempty"`     // rows a parser sent to this table; "" = plain rows
 	AnyTable bool     `json:"any_table,omitempty"` // all rows
+	Query    string   `json:"query,omitempty"`     // see streamstore.ParseQuery
+
+	// agg: over the folders in dirs (Dir is not used)
+	Dirs  []string             `json:"dirs,omitempty"`
+	Agg   *streamstore.AggSpec `json:"agg,omitempty"`
+	State string               `json:"state,omitempty"` // from the last answer, to count only newer rows
 
 	// raw
 	From  int64 `json:"from,omitempty"`
@@ -113,6 +119,9 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 	if err := json.Unmarshal(payload, &q); err != nil {
 		return nil, errors.New("invalid stream request")
 	}
+	if q.What == "agg" {
+		return c.streamAgg(q)
+	}
 	if q.What == "close" { // the folder is about to be deleted: let go of it
 		abs, err := filepath.Abs(q.Dir)
 		if err != nil {
@@ -159,8 +168,12 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 				}
 			}
 		}
-		if q.Conn != 0 {
-			rq.Match = func(r *streamstore.Row) bool { return r.Conn == q.Conn }
+		match, err := streamstore.ParseQuery(q.Query)
+		if err != nil {
+			return nil, err
+		}
+		if q.Conn != 0 || match != nil {
+			rq.Match = func(r *streamstore.Row) bool { return (q.Conn == 0 || r.Conn == q.Conn) && (match == nil || match(r)) }
 		}
 		if q.What == "names" {
 			type key struct{ name, proto string }
@@ -252,4 +265,31 @@ func (c *Connector) dispatchStream(payload []byte) []byte {
 		b, _ = json.Marshal(map[string]any{"ok": false, "error": err.Error()})
 	}
 	return b
+}
+
+// streamAgg counts rows of several folders together (the receivers of a table or a stream).
+func (c *Connector) streamAgg(q streamReq) (any, error) {
+	if q.Agg == nil {
+		return nil, errors.New("agg: nothing to count")
+	}
+	if len(q.Dirs) == 0 || len(q.Dirs) > 200 {
+		return nil, errors.New("agg: 1 to 200 folders")
+	}
+	rds := map[string]*streamstore.Reader{}
+	for _, d := range q.Dirs {
+		rd, err := c.streamReader(d)
+		if err != nil {
+			return nil, err
+		}
+		rds[filepath.Base(d)] = rd
+	}
+	r, err := streamstore.Agg(rds, *q.Agg, q.State)
+	if errors.Is(err, streamstore.ErrAggTooMany) {
+		return nil, errors.New("agg: too many buckets; narrow the range or use a wider interval")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"n": r.N, "v": r.V, "buckets": r.Buckets, "other": r.Other, "missing": r.Missing,
+		"upto": r.Upto, "scanned": r.Scanned, "resumed": r.Resumed, "state": r.State}, nil
 }
