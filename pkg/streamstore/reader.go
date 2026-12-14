@@ -323,6 +323,9 @@ type RowQuery struct {
 	Text      string
 	TextConns map[int64]bool
 	Match     func(*Row) bool // called last, for what is left
+	// Table chooses the rows a parser sent to this table; "" the plain rows. AnyTable takes all rows.
+	Table    string
+	AnyTable bool
 }
 
 // Rows calls fn for each chosen row until it returns false. Rows made from deleted raw data are left out. A row
@@ -351,7 +354,7 @@ func (r *Reader) Rows(q RowQuery, fn func(*Row) bool) error {
 			continue
 		}
 		var h *partHead
-		if q.TFrom != 0 || q.TTo != 0 || q.RawAfter != 0 || q.RawUpto != 0 || q.Name != "" || cut != 0 || grams != nil {
+		if q.TFrom != 0 || q.TTo != 0 || q.RawAfter != 0 || q.RawUpto != 0 || q.Name != "" || cut != 0 || grams != nil || !q.AnyTable {
 			if h, err = r.head(pf.path); err != nil {
 				if os.IsNotExist(err) {
 					continue
@@ -359,7 +362,8 @@ func (r *Reader) Rows(q RowQuery, fn func(*Row) bool) error {
 				return err
 			}
 			if (q.TTo != 0 && h.TMin > q.TTo) || (q.TFrom != 0 && h.TMax < q.TFrom) || (q.RawUpto != 0 && h.RawMin > q.RawUpto) ||
-				(q.RawAfter != 0 && h.RawMax <= q.RawAfter) || h.RawMax <= cut || (q.Name != "" && !has(h.Names, q.Name)) {
+				(q.RawAfter != 0 && h.RawMax <= q.RawAfter) || h.RawMax <= cut || (q.Name != "" && !has(h.Names, q.Name)) ||
+				(!q.AnyTable && !h.hasTable(q.Table)) {
 				continue
 			}
 		}
@@ -408,7 +412,7 @@ func (r *Reader) Rows(q RowQuery, fn func(*Row) bool) error {
 			return !((q.After > 0 && x.ID <= q.After) || (q.Before > 0 && x.ID >= q.Before) || x.RawFrom <= cut ||
 				(q.RawAfter != 0 && x.RawFrom <= q.RawAfter) || (q.RawUpto != 0 && x.RawFrom > q.RawUpto) ||
 				(q.TFrom != 0 && x.T < q.TFrom) || (q.TTo != 0 && x.T > q.TTo) || (q.Name != "" && x.Name != q.Name) ||
-				(len(q.States) > 0 && !has(q.States, x.State)))
+				(len(q.States) > 0 && !has(q.States, x.State)) || (!q.AnyTable && x.Table != q.Table))
 		}
 		var hit []bool
 		for w := 0; w < hi-lo; w += textWindow {

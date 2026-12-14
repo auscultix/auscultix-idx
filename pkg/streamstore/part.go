@@ -25,7 +25,24 @@ type Row struct {
 	State          string
 	Size           int
 	Fields, Units  []byte // JSON objects (Units may be empty)
+	// Table is the table a parser sent the row to; "" for a plain row. A table row has its values twice: as JSON in
+	// Fields (for showing and text search) and typed in Vals (stored by column, for counting and sums).
+	Table string
+	Vals  []Val
 }
+
+// Val is one typed value of a table row.
+type Val struct {
+	Name string
+	Type byte // 'i' integer, 'f' float, 'b' bool (I 0/1), 's' text, 't' time in µs (I), 'x' bytes (S)
+	I    int64
+	F    float64
+	S    string
+	Null bool
+}
+
+// ValTypes are the types a Val can have.
+const ValTypes = "ifbstx"
 
 // Checkpoint is how far parsing got. It is stored with the rows it produced.
 type Checkpoint struct {
@@ -37,23 +54,41 @@ const partMagic = "AXP1"
 
 // partHead is the start of a part file: enough to skip the part without reading its columns.
 type partHead struct {
-	Count      int        `json:"count"`
-	First      int64      `json:"first"` // id of the first row; ids follow without gaps
-	TMin       int64      `json:"tmin"`
-	TMax       int64      `json:"tmax"`
-	RawMin     int64      `json:"raw_min"`  // smallest RawFrom
-	RawMax     int64      `json:"raw_max"`  // largest RawFrom
-	TSorted    bool       `json:"t_sorted"` // times never go down, so a time range can be found by halving
-	Protos     []string   `json:"protos"`
-	Names      []string   `json:"names"`
-	States     []string   `json:"states"`
-	Cols       []colAt    `json:"cols"`
-	Grams      *colAt     `json:"grams,omitempty"` // text filters, one per gramRows rows (see grams.go); none in older parts
-	Checkpoint Checkpoint `json:"checkpoint"`
-	body       int        // where the columns start in the file
+	Count      int                   `json:"count"`
+	First      int64                 `json:"first"` // id of the first row; ids follow without gaps
+	TMin       int64                 `json:"tmin"`
+	TMax       int64                 `json:"tmax"`
+	RawMin     int64                 `json:"raw_min"`  // smallest RawFrom
+	RawMax     int64                 `json:"raw_max"`  // largest RawFrom
+	TSorted    bool                  `json:"t_sorted"` // times never go down, so a time range can be found by halving
+	Protos     []string              `json:"protos"`
+	Names      []string              `json:"names"`
+	States     []string              `json:"states"`
+	Cols       []colAt               `json:"cols"`
+	Grams      *colAt                `json:"grams,omitempty"`      // text filters, one per gramRows rows (see grams.go); none in older parts
+	Tables     []string              `json:"tables,omitempty"`     // dictionary of the table column; "" is a plain row
+	TableN     map[string]int        `json:"table_n,omitempty"`    // rows of each table
+	TableCols  map[string][]tableCol `json:"table_cols,omitempty"` // the typed columns of each table
+	Checkpoint Checkpoint            `json:"checkpoint"`
+	body       int                   // where the columns start in the file
 }
 
 func (h *partHead) last() int64 { return h.First + int64(h.Count) - 1 }
+
+// hasTable tells whether the part may have rows of a table ("" = plain rows). Older parts have only plain rows.
+func (h *partHead) hasTable(t string) bool {
+	if len(h.Tables) == 0 {
+		return t == ""
+	}
+	return has(h.Tables, t)
+}
+
+type tableCol struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Off  int    `json:"off"`
+	Len  int    `json:"len"`
+}
 
 type colAt struct {
 	Name string `json:"name"`
@@ -61,7 +96,9 @@ type colAt struct {
 	Len  int    `json:"len"`
 }
 
-var colNames = []string{"conn", "dir", "t", "raw", "proto", "name", "state", "size", "fields", "units"}
+var colNames = []string{"conn", "dir", "t", "raw", "proto", "name", "state", "size", "fields", "units", "table"}
+
+const oldCols = 10 // parts written before tables had no table column
 
 func partName(first, last int64) string { return fmt.Sprintf("rows-%016d-%016d.part", first, last) }
 
@@ -77,7 +114,7 @@ func encodePart(rows []Row, cp Checkpoint, enc *zstd.Encoder) []byte {
 		}
 		return uint64(i)
 	}
-	pa, na, sa := map[string]int{}, map[string]int{}, map[string]int{}
+	pa, na, sa, ta := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 	cols := make([][]byte, len(colNames))
 	var pt, praw int64
 	h.TSorted = true
@@ -98,6 +135,7 @@ func encodePart(rows []Row, cp Checkpoint, enc *zstd.Encoder) []byte {
 		cols[7] = binary.AppendUvarint(cols[7], uint64(r.Size))
 		cols[8] = append(binary.AppendUvarint(cols[8], uint64(len(r.Fields))), r.Fields...)
 		cols[9] = append(binary.AppendUvarint(cols[9], uint64(len(r.Units))), r.Units...)
+		cols[10] = binary.AppendUvarint(cols[10], dict(&h.Tables, ta, r.Table))
 		pt, praw = r.T, r.RawFrom
 	}
 	var body []byte
@@ -109,6 +147,9 @@ func encodePart(rows []Row, cp Checkpoint, enc *zstd.Encoder) []byte {
 	off := len(body)
 	body = enc.EncodeAll(encodeGrams(rows), body)
 	h.Grams = &colAt{"grams", off, len(body) - off}
+	if len(h.Tables) > 1 || len(h.Tables) == 1 && h.Tables[0] != "" {
+		body = encodeTables(&h, rows, enc, body)
+	}
 	hj, _ := json.Marshal(h)
 	out := make([]byte, 0, 8+len(hj)+len(body))
 	out = append(out, partMagic...)
@@ -145,10 +186,10 @@ func decodePart(b []byte, dec *zstd.Decoder) (*part, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(h.Cols) != len(colNames) {
+	if len(h.Cols) != len(colNames) && len(h.Cols) != oldCols {
 		return nil, errPart
 	}
-	cols := make([][]byte, len(colNames))
+	cols := make([][]byte, len(h.Cols))
 	for i, c := range h.Cols {
 		if c.Off < 0 || c.Off+c.Len > len(body) {
 			return nil, errPart
@@ -209,7 +250,15 @@ func decodePart(b []byte, dec *zstd.Decoder) (*part, error) {
 		r.Proto, r.Name, r.State = pick(h.Protos, uv(4)), pick(h.Names, uv(5)), pick(h.States, uv(6))
 		r.Size = int(uv(7))
 		r.Fields, r.Units = bs(8), bs(9)
+		if len(cols) > oldCols {
+			r.Table = pick(h.Tables, uv(10))
+		}
 		if err != nil {
+			return nil, err
+		}
+	}
+	if len(h.TableCols) > 0 {
+		if err := decodeTables(h, rows, body, dec); err != nil {
 			return nil, err
 		}
 	}

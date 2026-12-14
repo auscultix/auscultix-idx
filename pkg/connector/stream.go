@@ -33,6 +33,8 @@ type streamReq struct {
 	Text     string   `json:"text,omitempty"` // in fields, name or the connection's first address; ASCII letters in any case
 	Conn     int64    `json:"conn,omitempty"`
 	Limit    int      `json:"limit,omitempty"`
+	Table    string   `json:"table,omitempty"`     // rows a parser sent to this table; "" = plain rows
+	AnyTable bool     `json:"any_table,omitempty"` // all rows
 
 	// raw
 	From  int64 `json:"from,omitempty"`
@@ -58,6 +60,7 @@ type streamRow struct {
 	Size      int             `json:"size"`
 	Fields    json.RawMessage `json:"fields"`
 	Units     json.RawMessage `json:"units,omitempty"`
+	Table     string          `json:"table,omitempty"`
 	A         string          `json:"a"`
 	B         string          `json:"b"`
 	Transport string          `json:"transport"`
@@ -144,7 +147,7 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 			limit = 100
 		}
 		rq := streamstore.RowQuery{Desc: q.Desc, After: q.After, Before: q.Before, RawAfter: q.RawAfter, RawUpto: q.RawUpto, TFrom: q.TFrom, TTo: q.TTo,
-			Name: q.Name, States: q.States, Text: q.Text}
+			Name: q.Name, States: q.States, Text: q.Text, Table: q.Table, AnyTable: q.AnyTable}
 		if q.Text != "" { // text in a connection's first address picks all its rows
 			text := streamstore.Lower(q.Text)
 			for id, e := range conns {
@@ -181,7 +184,7 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 		err = rd.Rows(rq, func(r *streamstore.Row) bool {
 			ce := conns[r.Conn]
 			x := streamRow{ID: r.ID, Conn: r.Conn, Dir: r.Dir, T: r.T, RawFrom: r.RawFrom, RawTo: r.RawTo, Proto: r.Proto, Name: r.Name, State: r.State, Size: r.Size,
-				Fields: append(json.RawMessage(nil), r.Fields...), A: ce.A, B: ce.B, Transport: ce.Transport}
+				Fields: append(json.RawMessage(nil), r.Fields...), A: ce.A, B: ce.B, Transport: ce.Transport, Table: r.Table}
 			if len(r.Units) > 0 {
 				x.Units = append(json.RawMessage(nil), r.Units...)
 			}

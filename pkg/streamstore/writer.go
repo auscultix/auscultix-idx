@@ -404,6 +404,9 @@ func (w *Writer) AddRows(rows []Row) {
 			arena = append(arena, r.Units...)
 			r.Units = arena[at:len(arena):len(arena)]
 		}
+		if len(r.Vals) > 0 {
+			r.Vals = append([]Val(nil), r.Vals...)
+		}
 		w.rows = append(w.rows, r)
 	}
 }
