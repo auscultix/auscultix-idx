@@ -40,6 +40,7 @@ type AggSpec struct {
 	TZ       int64        `json:"tz,omitempty"` // seconds east of UTC, for day buckets
 	Buckets  []BucketSpec `json:"buckets,omitempty"`
 	Metrics  []MetricSpec `json:"metrics,omitempty"`
+	Sums     bool         `json:"sums,omitempty"` // count from the one-minute summaries (see SumsCheck), also of pruned rows
 }
 
 type BucketSpec struct {
@@ -74,6 +75,7 @@ type AggResult struct {
 	Scanned int64       `json:"scanned"` // rows read in this call
 	Resumed bool        `json:"resumed"`
 	State   string      `json:"state"`
+	Sums    bool        `json:"sums,omitempty"` // made from the summaries
 }
 
 type AggBucket struct {
@@ -183,6 +185,9 @@ func (s AggSpec) key(dirs []string) string {
 func Agg(rds map[string]*Reader, spec AggSpec, state string) (*AggResult, error) {
 	if err := spec.check(); err != nil {
 		return nil, err
+	}
+	if spec.Sums {
+		return aggSums(rds, spec)
 	}
 	match, err := ParseQuery(spec.Query)
 	if err != nil {

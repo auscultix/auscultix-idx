@@ -459,6 +459,9 @@ func (s *Sealing) Write() error {
 	w.sealMu.Lock()
 	b := encodePart(s.rows, s.cp, w.senc)
 	err := fsutil.WriteFileAtomic(filepath.Join(w.dir, partName(s.rows[0].ID, s.rows[len(s.rows)-1].ID)), b, 0o644)
+	if err == nil {
+		err = w.writeSums(s.rows)
+	}
 	w.sealMu.Unlock()
 	if err != nil {
 		return err
@@ -534,7 +537,7 @@ func (w *Writer) join() (bool, error) {
 		for _, p := range run {
 			w.remove(p.path)
 		}
-		return true, nil
+		return true, w.joinSums(run[0].first, run[len(run)-1].last)
 	}
 	return false, nil
 }
@@ -625,7 +628,8 @@ func (w *Writer) dropParts(gone func(*partHead) bool) error {
 	return nil
 }
 
-// ForgetRows deletes every part, so parsing starts again from the first raw record. Ids are not used again.
+// ForgetRows deletes every part, so parsing starts again from the first raw record. Ids are not used again. The
+// summaries of rows that parsing makes again go too; those of rows whose raw data was pruned stay.
 func (w *Writer) ForgetRows() error {
 	w.joinMu.Lock()
 	defer w.joinMu.Unlock()
@@ -633,6 +637,9 @@ func (w *Writer) ForgetRows() error {
 	defer w.mu.Unlock()
 	w.rows = nil
 	if err := w.saveFloor(); err != nil {
+		return err
+	}
+	if err := w.forgetSums(); err != nil {
 		return err
 	}
 	es, _ := os.ReadDir(w.dir)
@@ -668,7 +675,7 @@ func (w *Writer) Clear() error {
 	w.segs = nil
 	es, _ := os.ReadDir(w.dir)
 	for _, e := range es {
-		if strings.HasPrefix(e.Name(), "rows-") {
+		if strings.HasPrefix(e.Name(), "rows-") || strings.HasPrefix(e.Name(), "sums-") {
 			w.remove(filepath.Join(w.dir, e.Name()))
 		}
 	}

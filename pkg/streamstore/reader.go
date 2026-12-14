@@ -26,6 +26,11 @@ type Reader struct {
 	frOrd   []frameKey
 	grams   map[string][][]uint64 // text filters per part
 	gramOrd []string
+
+	sumMu    sync.Mutex
+	sumHeads map[string]*sumHead // summary files by path, time and size
+	sumDocs  map[string]*sumDoc
+	sumOrd   []string
 }
 
 type frameKey struct {
