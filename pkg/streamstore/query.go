@@ -13,11 +13,11 @@ import (
 // A query chooses rows, in the manner of a search box:
 //
 //	name:Reading and temperature > 30 and not state:bad
-//	dir:0   "text as is"   temperature:[20 to 30]   name:(Reading or Alarm)   has:temperature   name:Read*
+//	"max temp" > 30   has:"max temp"   dir:0   "text as is"   temperature:[20 to 30]   name:(Reading or Alarm)   has:temperature   name:Read*
 //
 // Terms next to each other must all match (and). A word or quoted text alone is looked for in the fields and the
 // name. A field is one of the row's own (name, proto, state, table, dir, conn, size, t), a table column, or a key of
-// the fields (a.b for one inside another). Text compares without case; numbers compare as numbers.
+// the fields (a.b for one inside another); a name with spaces or signs goes in quotes. Text compares without case; numbers compare as numbers.
 
 // QueryError is a mistake in a query, with the place it was found (1-based, in characters).
 type QueryError struct {
@@ -63,6 +63,9 @@ func qlex(src string) ([]qtok, error) {
 				j++
 			}
 			op := string(rs[i:j])
+			if op == "==" {
+				op = "="
+			}
 			if op == "!" {
 				return nil, &QueryError{i + 1, "! 다음에는 = 를 씁니다"}
 			}
@@ -174,18 +177,18 @@ func (p *qparser) primary() (cond, error) {
 		}
 		p.next()
 		return c, nil
-	case t.kind == 's' || t.kind == 'w' && !p.is('o', ":") && !isCmp(p.peek()):
+	case (t.kind == 's' || t.kind == 'w') && !p.is('o', ":") && !isCmp(p.peek()):
 		if t.kind == 'w' && (strings.EqualFold(t.text, "and") || strings.EqualFold(t.text, "or")) {
 			return nil, &QueryError{t.at, t.text + " 앞에 조건이 있어야 합니다"}
 		}
 		needle := Lower(t.text)
 		return func(e *rowEnv) bool { return e.hasText(needle) }, nil
-	case t.kind == 'w':
+	case t.kind == 'w' || t.kind == 's':
 		field := t.text
-		if strings.EqualFold(field, "has") && p.is('o', ":") {
+		if t.kind == 'w' && strings.EqualFold(field, "has") && p.is('o', ":") {
 			p.next()
 			f := p.next()
-			if f.kind != 'w' {
+			if f.kind != 'w' && f.kind != 's' {
 				return nil, &QueryError{f.at, "has: 다음에 칸 이름을 씁니다"}
 			}
 			name := f.text
@@ -353,6 +356,24 @@ type rowEnv struct {
 
 func (e *rowEnv) set(r *Row) { e.r, e.fields, e.read = r, nil, false }
 
+// member finds a.b inside a, or a key that has the dot in its own name ("line no.").
+func member(m map[string]any, name string) (any, bool) {
+	if x, ok := m[name]; ok {
+		return x, true
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] != '.' {
+			continue
+		}
+		if in, ok := m[name[:i]].(map[string]any); ok {
+			if x, ok := member(in, name[i+1:]); ok {
+				return x, true
+			}
+		}
+	}
+	return nil, false
+}
+
 // get: float64, string, bool or nil (a value that is there but empty); ok false when the row has no such field.
 func (e *rowEnv) get(name string) (any, bool) {
 	r := e.r
@@ -383,15 +404,9 @@ func (e *rowEnv) get(name string) (any, bool) {
 		e.read = true
 		_ = json.Unmarshal(r.Fields, &e.fields)
 	}
-	var x any = e.fields
-	for _, part := range strings.Split(name, ".") {
-		m, ok := x.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		if x, ok = m[part]; !ok {
-			return nil, false
-		}
+	x, ok := member(e.fields, name)
+	if !ok {
+		return nil, false
 	}
 	switch y := x.(type) {
 	case float64, string, bool, nil:

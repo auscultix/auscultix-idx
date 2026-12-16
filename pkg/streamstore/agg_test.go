@@ -86,6 +86,9 @@ func TestQuery(t *testing.T) {
 		"seq != 5":                          199,
 		"(name:a or name:b) and (seq < 10)": 4,
 		"not seq:5":                         299,
+		"seq == 5":                          count("seq = 5", all),
+		`"seq":5`:                           count("seq = 5", all),
+		`has:"temp" and "dev":M-1`:          20,
 	} {
 		if got := count(q, all); got != want {
 			t.Errorf("%q: %d rows, want %d", q, got, want)
@@ -99,6 +102,27 @@ func TestQuery(t *testing.T) {
 			t.Errorf("%q: no error", bad)
 		} else if _, ok := err.(*QueryError); !ok {
 			t.Errorf("%q: %T", bad, err)
+		}
+	}
+}
+
+// A field name with spaces or signs goes in quotes; "has" and "not" in quotes are fields too.
+func TestQueryQuotedField(t *testing.T) {
+	row := Row{Name: "a", Fields: json.RawMessage(`{"max temp":31.5,"a:b":"x y","has":3,"line no.":"L 1","in":{"x.y":{"z":7}},"말 \"인용\"":1}`)}
+	for q, want := range map[string]bool{
+		`"max temp" > 30`: true, `"max temp" == 31.5`: true, `"max temp":[0 to 10]`: false, `has:"max temp"`: true, `not has:"min temp"`: true,
+		`"a:b":"x y"`: true, `"a:b":(z or x*)`: true, `"has":3`: true, `"line no.":"L 1"`: true, `in.x.y.z:7`: true, `has:in.x.z`: false, `"말 \"인용\"" = 1`: true, `"max temp"`: true, `"x y"`: true,
+	} {
+		m, err := ParseQuery(q)
+		if err != nil {
+			t.Errorf("%s: %v", q, err)
+		} else if got := m(&row); got != want {
+			t.Errorf("%s: %v", q, got)
+		}
+	}
+	for _, bad := range []string{`"max temp":`, `"max temp" >`, `has:`, `a === 3`} {
+		if _, err := ParseQuery(bad); err == nil {
+			t.Errorf("%s: no error", bad)
 		}
 	}
 }
