@@ -18,7 +18,7 @@ const opStream byte = 7
 
 type streamReq struct {
 	Dir  string `json:"dir"`
-	What string `json:"what"` // rows, names, raw, conns, meta, last, checkpoint, floor, close
+	What string `json:"what"` // rows, names, tables, raw, conns, meta, last, checkpoint, floor, close
 
 	// rows, names
 	Desc     bool     `json:"desc,omitempty"`
@@ -228,6 +228,9 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 			return true
 		})
 		return map[string]any{"raw": out, "more": more}, err
+	case "tables":
+		ts, err := rd.Tables()
+		return map[string]any{"tables": ts}, err
 	case "conns":
 		evs, err := rd.Conns()
 		return map[string]any{"conns": evs}, err

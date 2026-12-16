@@ -10,10 +10,10 @@ import (
 
 // encodeTables writes the typed values of the table rows, one section per column of each table. A column holds,
 // for each row of its table in order, a byte 0 (no value) or 1 followed by the value. Columns are the names seen in
-// the table's rows of this part; a name with two types keeps the first, and the other values count as missing.
+// the table's rows of this part; a name with values of two types gets a type that holds both (see widen).
 func encodeTables(h *partHead, rows []Row, enc *zstd.Encoder, body []byte) []byte {
 	type col struct {
-		typ byte
+		typ byte // 0 = no value yet
 		b   []byte
 	}
 	tabs := map[string]map[string]*col{}
@@ -31,9 +31,21 @@ func encodeTables(h *partHead, rows []Row, enc *zstd.Encoder, body []byte) []byt
 			tabs[r.Table] = cs
 		}
 		for _, v := range r.Vals {
-			if cs[v.Name] == nil && validType(v.Type) {
-				cs[v.Name] = &col{typ: v.Type}
+			if !validType(v.Type) {
+				continue
+			}
+			c := cs[v.Name]
+			if c == nil {
+				c = &col{}
+				cs[v.Name] = c
 				order[r.Table] = append(order[r.Table], v.Name)
+			}
+			switch {
+			case v.Null || c.typ == v.Type: // an empty value says nothing of the type
+			case c.typ == 0:
+				c.typ = v.Type
+			default:
+				c.typ = widen(c.typ, v.Type)
 			}
 		}
 	}
@@ -45,6 +57,11 @@ func encodeTables(h *partHead, rows []Row, enc *zstd.Encoder, body []byte) []byt
 	sort.Strings(names)
 	for _, tn := range names {
 		cs := tabs[tn]
+		for _, c := range cs {
+			if c.typ == 0 {
+				c.typ = 's'
+			}
+		}
 		at := map[string]int{}
 		for i := range rows {
 			r := &rows[i]
@@ -62,11 +79,16 @@ func encodeTables(h *partHead, rows []Row, enc *zstd.Encoder, body []byte) []byt
 			for _, cn := range order[tn] {
 				c := cs[cn]
 				j, ok := at[cn]
-				if !ok || r.Vals[j].Null || r.Vals[j].Type != c.typ {
+				if !ok || r.Vals[j].Null {
 					c.b = append(c.b, 0)
 					continue
 				}
-				c.b = appendVal(append(c.b, 1), &r.Vals[j])
+				v := &r.Vals[j]
+				if v.Type != c.typ {
+					w := v.as(c.typ)
+					v = &w
+				}
+				c.b = appendVal(append(c.b, 1), v)
 			}
 		}
 		for _, cn := range order[tn] {
