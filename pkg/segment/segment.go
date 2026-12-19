@@ -726,6 +726,36 @@ func (r *Reader) LookupPrefix(prefix string) ([]posting.Entry, error) {
 }
 
 // GetDoc binary-searches docidx.dat and decompresses only the single Zstd block holding docID.
+// docEntryHeader reads the 14-byte doc entry header at raw[pos:] (id, payload length, meta length). It
+// returns the payload start, the offset of the next entry, and ok=false if the entry runs past raw.
+func docEntryHeader(raw []byte, pos int) (id uint64, pLen, mLen, body, next int, ok bool) {
+	if pos+14 > len(raw) {
+		return 0, 0, 0, 0, 0, false
+	}
+	id = binary.LittleEndian.Uint64(raw[pos : pos+8])
+	pLen = int(binary.LittleEndian.Uint32(raw[pos+8 : pos+12]))
+	mLen = int(binary.LittleEndian.Uint16(raw[pos+12 : pos+14]))
+	body = pos + 14
+	next = body + pLen + mLen
+	return id, pLen, mLen, body, next, next <= len(raw)
+}
+
+// buildDoc copies a doc's payload and parses its optional JSON meta ({"k":key,"f":fields}).
+func buildDoc(raw []byte, id uint64, body, pLen, mLen int) *Document {
+	doc := &Document{ID: id, Payload: append([]byte(nil), raw[body:body+pLen]...)}
+	if mLen > 0 {
+		var metaObj struct {
+			Key    string            `json:"k"`
+			Fields map[string]string `json:"f"`
+		}
+		if json.Unmarshal(raw[body+pLen:body+pLen+mLen], &metaObj) == nil {
+			doc.Key = metaObj.Key
+			doc.Fields = metaObj.Fields
+		}
+	}
+	return doc
+}
+
 func (r *Reader) GetDoc(docID uint64) (*Document, bool, error) {
 	if r.docsF == nil || len(r.Docs) == 0 || docID < r.MinDocID || docID > r.MaxDocID || r.IsDeleted(docID) {
 		return nil, false, nil
@@ -747,32 +777,14 @@ func (r *Reader) GetDoc(docID uint64) (*Document, bool, error) {
 	}
 	pos := 0
 	for i := uint16(0); i <= loc.IndexInBlk; i++ {
-		if pos+14 > len(raw) {
-			return nil, false, fmt.Errorf("corrupt doc block")
-		}
-		id := binary.LittleEndian.Uint64(raw[pos : pos+8])
-		pLen := int(binary.LittleEndian.Uint32(raw[pos+8 : pos+12]))
-		mLen := int(binary.LittleEndian.Uint16(raw[pos+12 : pos+14]))
-		pos += 14
-		if pos+pLen+mLen > len(raw) {
+		id, pLen, mLen, body, next, ok := docEntryHeader(raw, pos)
+		if !ok {
 			return nil, false, fmt.Errorf("corrupt doc entry")
 		}
 		if i == loc.IndexInBlk {
-			payload := append([]byte(nil), raw[pos:pos+pLen]...)
-			doc := &Document{ID: id, Payload: payload}
-			if mLen > 0 {
-				var metaObj struct {
-					Key    string            `json:"k"`
-					Fields map[string]string `json:"f"`
-				}
-				if json.Unmarshal(raw[pos+pLen:pos+pLen+mLen], &metaObj) == nil {
-					doc.Key = metaObj.Key
-					doc.Fields = metaObj.Fields
-				}
-			}
-			return doc, true, nil
+			return buildDoc(raw, id, body, pLen, mLen), true, nil
 		}
-		pos += pLen + mLen
+		pos = next
 	}
 	return nil, false, nil
 }
@@ -834,30 +846,15 @@ func (r *Reader) GetDocsBatch(docIDs []uint64) (map[uint64]*Document, error) {
 		}
 
 		pos := 0
-		for i := uint16(0); i <= maxIdx && pos+14 <= len(rawBuf); i++ {
-			id := binary.LittleEndian.Uint64(rawBuf[pos : pos+8])
-			pLen := int(binary.LittleEndian.Uint32(rawBuf[pos+8 : pos+12]))
-			mLen := int(binary.LittleEndian.Uint16(rawBuf[pos+12 : pos+14]))
-			pos += 14
-			if pos+pLen+mLen > len(rawBuf) {
+		for i := uint16(0); i <= maxIdx; i++ {
+			id, pLen, mLen, body, next, ok := docEntryHeader(rawBuf, pos)
+			if !ok {
 				break
 			}
 			if wantIdx[i] && !r.IsDeleted(id) {
-				payload := append([]byte(nil), rawBuf[pos:pos+pLen]...)
-				doc := &Document{ID: id, Payload: payload}
-				if mLen > 0 {
-					var metaObj struct {
-						Key    string            `json:"k"`
-						Fields map[string]string `json:"f"`
-					}
-					if json.Unmarshal(rawBuf[pos+pLen:pos+pLen+mLen], &metaObj) == nil {
-						doc.Key = metaObj.Key
-						doc.Fields = metaObj.Fields
-					}
-				}
-				out[id] = doc
+				out[id] = buildDoc(rawBuf, id, body, pLen, mLen)
 			}
-			pos += pLen + mLen
+			pos = next
 		}
 	}
 	return out, nil
@@ -1051,29 +1048,15 @@ func (r *Reader) AllLiveDocs() ([]Document, error) {
 		if err != nil {
 			return nil, err
 		}
-		for pos := 0; pos+14 <= len(raw); {
-			id := binary.LittleEndian.Uint64(raw[pos : pos+8])
-			pLen := int(binary.LittleEndian.Uint32(raw[pos+8 : pos+12]))
-			mLen := int(binary.LittleEndian.Uint16(raw[pos+12 : pos+14]))
-			pos += 14
-			if pos+pLen+mLen > len(raw) {
+		for pos := 0; ; {
+			id, pLen, mLen, body, next, ok := docEntryHeader(raw, pos)
+			if !ok {
 				break
 			}
 			if !r.IsDeleted(id) {
-				doc := Document{ID: id, Payload: append([]byte(nil), raw[pos:pos+pLen]...)}
-				if mLen > 0 {
-					var metaObj struct {
-						Key    string            `json:"k"`
-						Fields map[string]string `json:"f"`
-					}
-					if json.Unmarshal(raw[pos+pLen:pos+pLen+mLen], &metaObj) == nil {
-						doc.Key = metaObj.Key
-						doc.Fields = metaObj.Fields
-					}
-				}
-				out = append(out, doc)
+				out = append(out, *buildDoc(raw, id, body, pLen, mLen))
 			}
-			pos += pLen + mLen
+			pos = next
 		}
 	}
 	return out, nil
