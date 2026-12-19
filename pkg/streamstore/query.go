@@ -285,7 +285,11 @@ func equal(field string, v qtok) cond {
 
 func compare(field, op string, v qtok) cond {
 	num, err := strconv.ParseFloat(v.text, 64)
-	isNum := err == nil && v.kind == 'w'
+	// A numeric value compares numerically whether it is bare (size:100) or quoted (size:"100");
+	// requiring an unquoted token here made a quoted number match nothing on a numeric column and
+	// match everything under !=. (A non-numeric quoted value such as a version string still parses
+	// as err != nil and falls to the string comparison below, as before.)
+	isNum := err == nil
 	low := strings.ToLower(v.text)
 	b, isBool := map[string]bool{"true": true, "false": false}[low]
 	return func(e *rowEnv) bool {

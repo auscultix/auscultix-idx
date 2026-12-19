@@ -112,6 +112,9 @@ func TestQueryQuotedField(t *testing.T) {
 	for q, want := range map[string]bool{
 		`"max temp" > 30`: true, `"max temp" == 31.5`: true, `"max temp":[0 to 10]`: false, `has:"max temp"`: true, `not has:"min temp"`: true,
 		`"a:b":"x y"`: true, `"a:b":(z or x*)`: true, `"has":3`: true, `"line no.":"L 1"`: true, `in.x.y.z:7`: true, `has:in.x.z`: false, `"말 \"인용\"" = 1`: true, `"max temp"`: true, `"x y"`: true,
+		// a quoted numeric value compares numerically, like its bare form (has: is the reserved
+		// field-exists operator, so the colon form is checked on a non-reserved field instead)
+		`"max temp" == "31.5"`: true, `"max temp" > "30"`: true, `"max temp":"31.5"`: true, `has = "3"`: true, `has != "9"`: true, `has = "9"`: false,
 	} {
 		m, err := ParseQuery(q)
 		if err != nil {
