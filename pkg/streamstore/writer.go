@@ -175,6 +175,9 @@ func (w *Writer) load() error {
 	if w.senc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1)); err != nil {
 		return err
 	}
+	if err := w.reconcileSums(); err != nil {
+		return err
+	}
 	w.joinWake, w.joinDone = make(chan struct{}, 1), make(chan struct{})
 	go w.joiner()
 	return nil

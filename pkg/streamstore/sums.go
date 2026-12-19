@@ -270,6 +270,53 @@ func listSums(dir string) ([]partFile, error) {
 	return out, nil
 }
 
+// reconcileSums rebuilds any part summary lost to a crash in the window inside Sealing.Write between
+// a part's atomic write — which also makes its embedded checkpoint durable — and its summary write.
+// On resume the capture engine skips past a durable part's rows, so a summary never written that way
+// would stay missing and the Sums aggregation path (long-range and post-prune counts behind alerts and
+// dashboards) would undercount by that part forever. For every part file with no matching summary file,
+// this re-summarizes its rows and writes the summary. A part whose rows carry no table legitimately has
+// no summary (summarize returns nil) and is left as is; such parts are the only ones re-read on a clean
+// start. Runs once at Open, single-threaded, before the joiner starts.
+func (w *Writer) reconcileSums() error {
+	parts, err := listParts(w.dir)
+	if err != nil || len(parts) == 0 {
+		return err
+	}
+	sums, err := listSums(w.dir)
+	if err != nil {
+		return err
+	}
+	have := make(map[[2]int64]bool, len(sums))
+	for _, s := range sums {
+		have[[2]int64{s.first, s.last}] = true
+	}
+	var dec *zstd.Decoder
+	for _, p := range parts {
+		if have[[2]int64{p.first, p.last}] {
+			continue
+		}
+		if dec == nil {
+			if dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1)); err != nil {
+				return err
+			}
+			defer dec.Close()
+		}
+		b, err := os.ReadFile(p.path)
+		if err != nil {
+			return err
+		}
+		pt, err := decodePart(b, dec)
+		if err != nil {
+			return err
+		}
+		if err := w.writeSums(pt.rows); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // writeSums stores the summary of rows just stored as a part. Called with sealMu held.
 func (w *Writer) writeSums(rows []Row) error {
 	d := summarize(rows)

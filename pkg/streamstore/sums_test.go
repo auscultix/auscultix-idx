@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -151,4 +152,75 @@ func TestSums(t *testing.T) {
 	}
 	_ = json.Valid
 	_ = math.Abs
+}
+
+// TestReconcileLostSum simulates a crash inside Sealing.Write after a part's atomic write (its
+// checkpoint now durable) but before its summary write: the summary file is missing while the part
+// stays. On reopen, reconcileSums must rebuild the lost summary so the Sums aggregation path does not
+// undercount.
+func TestReconcileLostSum(t *testing.T) {
+	dir := t.TempDir()
+	opt := Options{JoinParts: 100, SegmentRaw: 256, FrameBytes: 128} // JoinParts high so the 8 parts are not joined
+	w, err := Open(dir, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := raws(400, 1, 100)
+	if err := w.Append(rs); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 400; i += 50 { // eight parts, eight summaries
+		seal(t, w, sumRows(rs[i:i+50], i), rs[i+49].Seq)
+	}
+	w.Close()
+	if n := countSums(dir); n != 8 {
+		t.Fatalf("setup: %d summaries, want 8", n)
+	}
+
+	// Drop one summary file, leaving its part (and checkpoint) durable.
+	var removed string
+	es, _ := os.ReadDir(dir)
+	for _, e := range es {
+		if strings.HasPrefix(e.Name(), "sums-") {
+			removed = e.Name()
+			if err := os.Remove(filepath.Join(dir, removed)); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if countSums(dir) != 7 {
+		t.Fatalf("expected 7 summaries after the drop")
+	}
+
+	// Reopen: reconcileSums rebuilds the lost summary from its still-durable part.
+	w, err = Open(dir, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if n := countSums(dir); n != 8 {
+		t.Fatalf("reconcile left %d summaries, want 8", n)
+	}
+	if _, err := os.Stat(filepath.Join(dir, removed)); err != nil {
+		t.Fatalf("lost summary %s was not rebuilt: %v", removed, err)
+	}
+
+	// The Sums path matches a full scan again: no undercount.
+	rd, _ := NewReader(dir)
+	defer rd.Close()
+	spec := AggSpec{Table: "readings", Buckets: []BucketSpec{{Kind: "time", Interval: 5 * 60e6}},
+		Metrics: []MetricSpec{{Kind: "count"}, {Kind: "sum", Field: "temp"}}}
+	full, err := Agg(map[string]*Reader{"a": rd}, spec, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Sums = true
+	sums, err := Agg(map[string]*Reader{"a": rd}, spec, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sums.N != 400 || sums.N != full.N {
+		t.Fatalf("after reconcile: sums N=%d, full N=%d, want 400", sums.N, full.N)
+	}
 }
