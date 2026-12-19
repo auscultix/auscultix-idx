@@ -42,7 +42,8 @@ type sumCol struct {
 	P  map[int32]int64  `json:"p,omitempty"`
 	Q  map[int32]int64  `json:"q,omitempty"`
 	Z  int64            `json:"z,omitempty"`
-	V  map[string]int64 `json:"v,omitempty"` // text values
+	V  map[string]int64 `json:"v,omitempty"` // text values (at most MaxSumValues distinct kept)
+	T  int64            `json:"t,omitempty"` // total text values seen, cap-dropped ones included
 }
 
 type sumMin struct {
@@ -92,7 +93,9 @@ func (c *sumCol) addNum(v float64) {
 	c.set(m)
 }
 
-func (c *sumCol) addText(s string, n int64) {
+// putText records a value into the capped map only; T (the true total) is accounted separately so
+// merging an older summary's kept values never double-counts what addText already totalled.
+func (c *sumCol) putText(s string, n int64) {
 	if c.V == nil {
 		c.V = map[string]int64{}
 	}
@@ -101,13 +104,19 @@ func (c *sumCol) addText(s string, n int64) {
 	}
 }
 
+func (c *sumCol) addText(s string, n int64) {
+	c.T += n
+	c.putText(s, n)
+}
+
 func (c *sumCol) merge(o *sumCol) {
 	m := c.state()
 	mergeM(m, o.state())
 	c.set(m)
 	for k, v := range o.V {
-		c.addText(k, v)
+		c.putText(k, v)
 	}
+	c.T += o.T // o.T carries the cap-dropped count too, which o.V no longer holds
 }
 
 func (d *sumDoc) merge(o *sumDoc) {
@@ -676,7 +685,7 @@ func aggSums(rds map[string]*Reader, spec AggSpec) (*AggResult, error) {
 		if b.Kind == "time" {
 			return child(strconv.FormatInt(floorTo(at, int64(b.Interval), tz), 10), cnt)
 		}
-		var got int64
+		var got, present int64
 		if c := m.Cols[b.Field]; c != nil {
 			for v, k := range c.V {
 				got += k
@@ -684,8 +693,17 @@ func aggSums(rds map[string]*Reader, spec AggSpec) (*AggResult, error) {
 					return false
 				}
 			}
+			// present = rows that had this field. Newer summaries record the true total in T;
+			// older ones (T==0) only know the kept total (got), so fall back to it. The gap
+			// present-got is the terms dropped by the MaxSumValues cap: those are Other, not
+			// Missing, matching the scan path where terms beyond the requested size are Other.
+			present = got
+			if c.T > got {
+				present = c.T
+			}
 		}
-		n.Missing += cnt - got
+		n.Missing += cnt - present
+		n.Over += present - got
 		return true
 	}
 	names := make([]string, 0, len(rds))

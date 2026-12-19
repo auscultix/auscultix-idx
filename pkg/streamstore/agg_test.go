@@ -283,3 +283,63 @@ func TestAggKinds(t *testing.T) {
 		t.Errorf("too many buckets: %v", err)
 	}
 }
+
+// TestSumsTermsCapSplit: when a text column has more distinct values than the summary cap
+// (MaxSumValues), the dropped values are reported as Other, not Missing. Missing stays the count of
+// rows that truly lacked the field — the same split the scan path makes.
+func TestSumsTermsCapSplit(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var rows []Row
+	id := int64(0)
+	add := func(at int64, vals []Val) {
+		id++
+		rows = append(rows, Row{ID: id, T: 1_000_000 + at, Table: "t", Fields: []byte(`{}`), Vals: vals})
+	}
+	nDistinct := MaxSumValues + 50 // 150: 100 kept, 50 dropped by the cap
+	for i := 0; i < nDistinct; i++ {
+		add(int64(i), []Val{{Name: "k", Type: 's', S: fmt.Sprintf("v%03d", i)}})
+	}
+	nMissing := 30
+	for i := 0; i < nMissing; i++ {
+		add(int64(500+i), []Val{{Name: "other", Type: 's', S: "z"}}) // no "k" field
+	}
+	w.AddRows(rows)
+	if err := w.Seal(Checkpoint{Upto: int64(len(rows)), States: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	rd, err := NewReader(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	size := 5
+	spec := AggSpec{Sums: true, Table: "t", Buckets: []BucketSpec{{Kind: "terms", Field: "k", Size: size}}, Metrics: []MetricSpec{{Kind: "count"}}}
+	r, err := Agg(map[string]*Reader{"1": rd}, spec, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := int64(nDistinct + nMissing)
+	if r.N != total {
+		t.Fatalf("N = %d, want %d", r.N, total)
+	}
+	if r.Missing != int64(nMissing) {
+		t.Errorf("Missing = %d, want %d (cap-dropped terms must not count as missing)", r.Missing, nMissing)
+	}
+	// top `size` shown; every other present term (incl. the cap-dropped 50) is Other
+	wantOther := int64(nDistinct - size)
+	if r.Other != wantOther {
+		t.Errorf("Other = %d, want %d", r.Other, wantOther)
+	}
+	var shown int64
+	for _, b := range r.Buckets {
+		shown += b.N
+	}
+	if shown+r.Other+r.Missing != total {
+		t.Errorf("shown(%d)+other(%d)+missing(%d) != total(%d)", shown, r.Other, r.Missing, total)
+	}
+}

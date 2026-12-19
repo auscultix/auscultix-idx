@@ -93,6 +93,7 @@ type aggNode struct {
 	M       []*mState           `json:"m"`
 	Sub     map[string]*aggNode `json:"s,omitempty"`
 	Missing int64               `json:"x,omitempty"`
+	Over    int64               `json:"o,omitempty"` // terms the summary dropped at the cap; folded into Other
 }
 
 type mState struct {
@@ -419,7 +420,7 @@ func addMetric(s *mState, m MetricSpec, e *rowEnv) {
 
 // finish turns a node's buckets into the result: time and numbers in order, terms by count (the first Size).
 func finish(n *aggNode, spec AggSpec, level int, tz int64) *AggResult {
-	out := &AggResult{N: n.N, V: metricValues(n, spec), Missing: n.Missing, Buckets: []AggBucket{}}
+	out := &AggResult{N: n.N, V: metricValues(n, spec), Missing: n.Missing, Other: n.Over, Buckets: []AggBucket{}}
 	if level >= len(spec.Buckets) {
 		return out
 	}
