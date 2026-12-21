@@ -14,6 +14,7 @@ import (
 	"math/bits"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -41,8 +42,13 @@ type AggSpec struct {
 	Buckets  []BucketSpec `json:"buckets,omitempty"`
 	Metrics  []MetricSpec `json:"metrics,omitempty"`
 	Sums     bool         `json:"sums,omitempty"`   // count from the one-minute summaries (see SumsCheck), also of pruned rows
-	Tokens   []TokenDef   `json:"tokens,omitempty"` // rules for tok.<name>:value in Query
+	Tokens   []TokenDef   `json:"tokens,omitempty"` // rules for tok.<name>:value in Query, and for terms of tok.<name>
+
+	toks TokenSet // compiled Tokens
 }
+
+// MaxRowTokens is how many different tokens of one row a terms bucket of tok.<name> counts (the first ones).
+const MaxRowTokens = 64
 
 type BucketSpec struct {
 	Kind     string     `json:"kind"`               // time, terms, histogram, ranges
@@ -199,6 +205,12 @@ func Agg(rds map[string]*Reader, spec AggSpec, state string) (*AggResult, error)
 	if err != nil {
 		return nil, err
 	}
+	for _, b := range spec.Buckets {
+		if name, ok := strings.CutPrefix(b.Field, "tok."); ok && b.Kind == "terms" && toks[name] == nil {
+			return nil, errors.New("없는 토큰입니다: " + b.Field)
+		}
+	}
+	spec.toks = toks
 	names := make([]string, 0, len(rds))
 	for d := range rds {
 		names = append(names, d)
@@ -323,6 +335,32 @@ func add(n *aggNode, e *rowEnv, spec AggSpec, level int, tz int64, nodes *int) b
 		return true
 	}
 	b := spec.Buckets[level]
+	if name, isTok := strings.CutPrefix(b.Field, "tok."); isTok && b.Kind == "terms" && spec.toks[name] != nil {
+		// a row has many tokens: it counts once in each of its tokens' buckets
+		list := spec.toks[name].of(e)
+		if len(list) == 0 {
+			n.Missing++
+			return true
+		}
+		if n.Sub == nil {
+			n.Sub = map[string]*aggNode{}
+		}
+		for _, tok := range list[:min(len(list), MaxRowTokens)] {
+			c := n.Sub["s"+tok]
+			if c == nil {
+				if *nodes >= MaxAggBuckets {
+					return false
+				}
+				*nodes++
+				c = &aggNode{}
+				n.Sub["s"+tok] = c
+			}
+			if !add(c, e, spec, level+1, tz, nodes) {
+				return false
+			}
+		}
+		return true
+	}
 	key, ok := bucketKey(b, e, tz)
 	if !ok {
 		n.Missing++

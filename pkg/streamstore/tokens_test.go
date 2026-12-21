@@ -129,3 +129,40 @@ func TestTokenNeedNeverMisses(t *testing.T) {
 		t.Logf("%s: %d rows, need %q", q, len(fast), need)
 	}
 }
+
+// A terms bucket of tok.<name> counts a row once under each of its tokens; rows without one are missing.
+func TestTokenTermsAgg(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := []string{"from 10.0.0.1 to 10.0.0.2", "from 10.0.0.1", "no address", "10.0.0.3 and 10.0.0.1 and 10.0.0.1"}
+	var rows []Row
+	for i, m := range msgs {
+		b, _ := json.Marshal(map[string]any{"msg": m})
+		rows = append(rows, Row{Conn: 1, T: int64(i + 1), RawFrom: int64(i + 1), RawTo: int64(i + 1), Name: "log", Fields: b})
+	}
+	w.AddRows(rows)
+	if err := w.Seal(Checkpoint{Upto: int64(len(rows))}); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	rd, _ := NewReader(dir)
+	defer rd.Close()
+	ip := TokenDef{Name: "ip", Fields: []string{"msg"}, Analyzer: tokenizer.Spec{Tokenizer: "pattern", Options: map[string]string{"pattern": `\d+\.\d+\.\d+\.\d+`, "mode": "match"}}}
+	r, err := Agg(map[string]*Reader{"1": rd}, AggSpec{AnyTable: true, Tokens: []TokenDef{ip}, Buckets: []BucketSpec{{Kind: "terms", Field: "tok.ip", Size: 10}}, Metrics: []MetricSpec{{Kind: "count"}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, b := range r.Buckets {
+		got[b.Key] = b.N
+	}
+	if r.N != 4 || r.Missing != 1 || !reflect.DeepEqual(got, map[string]int64{"10.0.0.1": 3, "10.0.0.2": 1, "10.0.0.3": 1}) || r.Buckets[0].Key != "10.0.0.1" {
+		t.Fatalf("%+v %v", r, got)
+	}
+	if _, err := Agg(map[string]*Reader{"1": rd}, AggSpec{AnyTable: true, Buckets: []BucketSpec{{Kind: "terms", Field: "tok.ip", Size: 10}}}, ""); err == nil {
+		t.Fatal("unknown token in a bucket")
+	}
+}
