@@ -84,8 +84,10 @@ func qlex(src string) ([]qtok, error) {
 }
 
 type qparser struct {
-	toks []qtok
-	i    int
+	toks   []qtok
+	i      int
+	tokens TokenSet
+	need   [][]byte // text every chosen row holds; parts under or / not are taken back out
 }
 
 func (p *qparser) peek() qtok { return p.toks[p.i] }
@@ -100,30 +102,46 @@ type cond func(e *rowEnv) bool
 
 // ParseQuery compiles a query; "" chooses every row.
 func ParseQuery(src string) (func(*Row) bool, error) {
+	m, _, err := ParseQueryTokens(src, nil)
+	return m, err
+}
+
+// ParseQueryTokens compiles a query that may use tok.<name>:value with the given token rules. need is text every
+// chosen row must hold (from tokens that all rows must have), for RowQuery.Need.
+func ParseQueryTokens(src string, toks TokenSet) (func(*Row) bool, [][]byte, error) {
+	m, need, err := parseQuery(src, toks)
+	return m, need, err
+}
+
+func parseQuery(src string, toks TokenSet) (func(*Row) bool, [][]byte, error) {
 	if strings.TrimSpace(src) == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if len(src) > 4000 {
-		return nil, &QueryError{1, "조회문이 너무 깁니다"}
+		return nil, nil, &QueryError{1, "조회문이 너무 깁니다"}
 	}
-	toks, err := qlex(src)
+	lexed, err := qlex(src)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	p := &qparser{toks: toks}
+	p := &qparser{toks: lexed, tokens: toks}
 	c, err := p.or()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if t := p.peek(); t.kind != 'e' {
-		return nil, &QueryError{t.at, "여기서 조회문이 끝나야 합니다: " + t.text}
+		return nil, nil, &QueryError{t.at, "여기서 조회문이 끝나야 합니다: " + t.text}
 	}
 	env := &rowEnv{}
-	return func(r *Row) bool { env.set(r); return c(env) }, nil
+	return func(r *Row) bool { env.set(r); return c(env) }, p.need, nil
 }
 
 func (p *qparser) or() (cond, error) {
+	at := len(p.need)
 	a, err := p.and()
+	if err == nil && p.is('w', "or") {
+		defer func() { p.need = p.need[:at] }() // one side is enough: none of the text is needed
+	}
 	for err == nil && p.is('w', "or") {
 		p.next()
 		var b cond
@@ -155,7 +173,9 @@ func (p *qparser) and() (cond, error) {
 func (p *qparser) not() (cond, error) {
 	if p.is('w', "not") {
 		p.next()
+		at := len(p.need)
 		c, err := p.not()
+		p.need = p.need[:at]
 		if err != nil {
 			return nil, err
 		}
@@ -194,6 +214,10 @@ func (p *qparser) primary() (cond, error) {
 			name := f.text
 			return func(e *rowEnv) bool { v, ok := e.get(name); return ok && v != nil }, nil
 		}
+		if name, ok := strings.CutPrefix(field, "tok."); ok && t.kind == 'w' && (p.is('o', ":") || p.is('o', "=")) {
+			p.next()
+			return p.tokenMatch(name)
+		}
 		op := p.next()
 		if op.text == ":" {
 			return p.match(field)
@@ -208,6 +232,49 @@ func (p *qparser) primary() (cond, error) {
 		return nil, &QueryError{t.at, "조건이 더 있어야 합니다"}
 	}
 	return nil, &QueryError{t.at, "여기에 올 수 없습니다: " + t.text}
+}
+
+// tokenMatch is what comes after tok.<name>: or tok.<name>=: a value, value*, or (a or b).
+func (p *qparser) tokenMatch(name string) (cond, error) {
+	one := func() (cond, []byte, error) {
+		v := p.next()
+		if v.kind != 'w' && v.kind != 's' {
+			return nil, nil, &QueryError{v.at, "tok." + name + " 다음에 값을 씁니다"}
+		}
+		return tokenCond(p.tokens, name, v)
+	}
+	if !p.is('o', "(") {
+		c, need, err := one()
+		if err == nil && need != nil {
+			p.need = append(p.need, need)
+		}
+		return c, err
+	}
+	p.next()
+	var cs []cond
+	for {
+		c, _, err := one()
+		if err != nil {
+			return nil, err
+		}
+		cs = append(cs, c)
+		if p.is('o', ")") {
+			p.next()
+			break
+		}
+		if !p.is('w', "or") {
+			return nil, &QueryError{p.peek().at, "값 사이에는 or 를 씁니다"}
+		}
+		p.next()
+	}
+	return func(e *rowEnv) bool {
+		for _, c := range cs {
+			if c(e) {
+				return true
+			}
+		}
+		return false
+	}, nil
 }
 
 func isCmp(t qtok) bool {

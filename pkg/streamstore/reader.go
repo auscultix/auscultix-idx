@@ -325,7 +325,9 @@ type RowQuery struct {
 	States        []string // one of these
 	// Text is looked for in the fields and the name, ASCII letters in any case. Rows of TextConns match it
 	// as well (for text found in what is known of the connection).
-	Text      string
+	Text string
+	// Need is text every chosen row holds (see ParseQueryTokens): blocks whose filters lack it are skipped.
+	Need      [][]byte
 	TextConns map[int64]bool
 	Match     func(*Row) bool // called last, for what is left
 	// Table chooses the rows a parser sent to this table; "" the plain rows. AnyTable takes all rows.
@@ -352,6 +354,11 @@ func (r *Reader) Rows(q RowQuery, fn func(*Row) bool) error {
 		text = Lower(q.Text)
 		if len(text) >= 3 && len(q.TextConns) == 0 {
 			grams = gramsOf(text)
+		}
+	}
+	for _, n := range q.Need {
+		if len(n) >= 3 {
+			grams = append(grams, gramsOf(n)...)
 		}
 	}
 	for _, pf := range parts {

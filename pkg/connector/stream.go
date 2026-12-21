@@ -36,6 +36,9 @@ type streamReq struct {
 	Table    string   `json:"table,omitempty"`     // rows a parser sent to this table; "" = plain rows
 	AnyTable bool     `json:"any_table,omitempty"` // all rows
 	Query    string   `json:"query,omitempty"`     // see streamstore.ParseQuery
+	// Tokens are the rules tok.<name>:value in Query uses (streamstore.TokenDef); with What "tokens", Text is
+	// split by each rule and the tokens are given back (no folder is read)
+	Tokens []streamstore.TokenDef `json:"tokens,omitempty"`
 
 	// agg: over the folders in dirs (Dir is not used)
 	Dirs  []string             `json:"dirs,omitempty"`
@@ -122,6 +125,16 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 	if q.What == "agg" {
 		return c.streamAgg(q)
 	}
+	if q.What == "tokens" {
+		toks, err := streamstore.CompileTokens(q.Tokens)
+		if err != nil {
+			return nil, err
+		}
+		if len(q.Text) > 64<<10 {
+			return nil, errors.New("미리 볼 글은 64KB 까지입니다")
+		}
+		return map[string]any{"tokens": toks.Preview(q.Text)}, nil
+	}
 	if q.What == "close" { // the folder is about to be deleted: let go of it
 		abs, err := filepath.Abs(q.Dir)
 		if err != nil {
@@ -168,10 +181,15 @@ func (c *Connector) streamCall(payload []byte) (any, error) {
 				}
 			}
 		}
-		match, err := streamstore.ParseQuery(q.Query)
+		toks, err := streamstore.CompileTokens(q.Tokens)
 		if err != nil {
 			return nil, err
 		}
+		match, need, err := streamstore.ParseQueryTokens(q.Query, toks)
+		if err != nil {
+			return nil, err
+		}
+		rq.Need = need
 		if q.Conn != 0 || match != nil {
 			rq.Match = func(r *streamstore.Row) bool { return (q.Conn == 0 || r.Conn == q.Conn) && (match == nil || match(r)) }
 		}

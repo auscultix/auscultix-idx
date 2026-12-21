@@ -40,7 +40,8 @@ type AggSpec struct {
 	TZ       int64        `json:"tz,omitempty"` // seconds east of UTC, for day buckets
 	Buckets  []BucketSpec `json:"buckets,omitempty"`
 	Metrics  []MetricSpec `json:"metrics,omitempty"`
-	Sums     bool         `json:"sums,omitempty"` // count from the one-minute summaries (see SumsCheck), also of pruned rows
+	Sums     bool         `json:"sums,omitempty"`   // count from the one-minute summaries (see SumsCheck), also of pruned rows
+	Tokens   []TokenDef   `json:"tokens,omitempty"` // rules for tok.<name>:value in Query
 }
 
 type BucketSpec struct {
@@ -190,7 +191,11 @@ func Agg(rds map[string]*Reader, spec AggSpec, state string) (*AggResult, error)
 	if spec.Sums {
 		return aggSums(rds, spec)
 	}
-	match, err := ParseQuery(spec.Query)
+	toks, err := CompileTokens(spec.Tokens)
+	if err != nil {
+		return nil, err
+	}
+	match, need, err := ParseQueryTokens(spec.Query, toks)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +249,7 @@ func Agg(rds map[string]*Reader, spec AggSpec, state string) (*AggResult, error)
 		m := marks[d]
 		m.Upto = after
 		var tooMany bool
-		err := rds[d].Rows(RowQuery{After: after, TFrom: spec.TFrom, TTo: spec.TTo, Table: spec.Table, AnyTable: spec.AnyTable}, func(r *Row) bool {
+		err := rds[d].Rows(RowQuery{After: after, TFrom: spec.TFrom, TTo: spec.TTo, Table: spec.Table, AnyTable: spec.AnyTable, Need: need}, func(r *Row) bool {
 			if r.ID > m.Upto {
 				m.Upto = r.ID
 			}
