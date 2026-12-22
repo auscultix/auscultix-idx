@@ -118,7 +118,7 @@ func parseQuery(src string, toks TokenSet) (func(*Row) bool, [][]byte, error) {
 		return nil, nil, nil
 	}
 	if len(src) > 4000 {
-		return nil, nil, &QueryError{1, "조회문이 너무 깁니다"}
+		return nil, nil, &QueryError{1, "쿼리가 너무 깁니다"}
 	}
 	lexed, err := qlex(src)
 	if err != nil {
@@ -130,7 +130,7 @@ func parseQuery(src string, toks TokenSet) (func(*Row) bool, [][]byte, error) {
 		return nil, nil, err
 	}
 	if t := p.peek(); t.kind != 'e' {
-		return nil, nil, &QueryError{t.at, "여기서 조회문이 끝나야 합니다: " + t.text}
+		return nil, nil, &QueryError{t.at, "여기서 쿼리가 끝나야 합니다: " + t.text}
 	}
 	env := &rowEnv{}
 	return func(r *Row) bool { env.set(r); return c(env) }, p.need, nil
