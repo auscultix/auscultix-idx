@@ -28,7 +28,7 @@ func (c *Connector) withAuth(next http.HandlerFunc) http.HandlerFunc {
 					tok = strings.TrimPrefix(auth, "Bearer ")
 				}
 			}
-			if tok != c.opts.AuthToken {
+			if !tokenEqual(tok, c.opts.AuthToken) {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 				return
 			}

@@ -724,14 +724,73 @@ func resolveSource(c *gCol, srcs []gsrc) int {
 	return -1
 }
 
+// runCore runs one SELECT core: it opens the sources, places the conditions, reads the tables
+// (through their indexes where it can), walks the joined rows and projects or aggregates them.
 func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]string, [][]gval, [][]gval, error) {
+	srcs, err := x.openSources(core, outer)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	items := coreItems(core)
+	onAt, whereAt := placeConds(core, srcs, items)
+	probes := findProbes(srcs, onAt, whereAt, items)
+	if stop == 0 {
+		// LIMIT 0 gives no rows: read none, but check the columns as a NULL row (a query for
+		// whether a column exists must still fail when it does not)
+		if err := x.checkColumns(core, srcs, outer, items, order, onAt, whereAt); err != nil {
+			return nil, nil, nil, err
+		}
+		return outputNames(core, srcs), nil, nil, nil
+	}
+	if err := x.readSources(srcs, onAt, whereAt, items, stop); err != nil {
+		return nil, nil, nil, err
+	}
+
+	sc := &coreScan{x: x, core: core, outer: outer, order: order, stop: stop, items: items,
+		srcs: srcs, onAt: onAt, whereAt: whereAt, probes: probes, isAgg: coreIsAgg(core, order)}
+	names := outputNames(core, srcs)
+	sc.cur = make([]gbind, len(srcs))
+	for i := range srcs {
+		sc.cur[i] = gbind{name: srcs[i].name, table: srcs[i].table, meta: srcs[i].meta}
+	}
+	ok, err := allTrue(whereAt[len(srcs)], &genv{x: x, outer: outer, items: items})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if ok {
+		if err := sc.walk(0); err != nil && err != errStopScan {
+			return nil, nil, nil, err
+		}
+	}
+
+	outRows, outKeys := sc.outRows, sc.outKeys
+	if sc.isAgg {
+		var flat [][]gbind
+		for _, g := range sc.groups {
+			flat = append(flat, g[0])
+		}
+		rows, keys, err := x.aggregateCore(core, srcs, flat, outer, items, order)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		outRows, outKeys = rows, keys
+	}
+	if core.distinct {
+		outRows, outKeys = distinctOut(outRows, outKeys)
+	}
+	return names, outRows, outKeys, nil
+}
+
+// openSources opens each FROM source: a subquery is run now, a known table is read now, and any
+// other table only gets its columns (its rows are read once the conditions are known).
+func (x *gexec) openSources(core *gCore, outer *genv) ([]gsrc, error) {
 	srcs := make([]gsrc, len(core.from))
 	for i, f := range core.from {
 		s := gsrc{name: f.alias, table: f.table, join: f.join}
 		if f.sub != nil {
 			cols, rows, err := x.runSelect(f.sub, outer, -1)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, err
 			}
 			aff := make([]byte, len(cols))
 			for j := range aff {
@@ -741,11 +800,11 @@ func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]s
 		} else if x.tables[f.table] != nil || isMasterName(f.table) || f.table == sequenceName {
 			t, err := x.table(f.table)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, err
 			}
 			s.t = t
 		} else if _, err := x.managed(f.table); err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 		if s.name == "" {
 			s.name = f.table
@@ -757,17 +816,27 @@ func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]s
 		}
 		srcs[i] = s
 	}
-	n := len(srcs)
+	return srcs, nil
+}
+
+// coreItems maps each output alias to its expression.
+func coreItems(core *gCore) map[string]gExpr {
 	items := map[string]gExpr{}
 	for _, it := range core.items {
 		if it.alias != "" && it.x != nil {
 			items[it.alias] = it.x
 		}
 	}
+	return items
+}
 
-	// conditions: ON of each join and WHERE, split at AND, each placed at the last source it reads
-	onAt := make([][]gExpr, n)
-	whereAt := make([][]gExpr, n+1) // index n: none of the sources (checked once)
+// placeConds splits the ON of each join and the WHERE at AND and places each condition at the last
+// source it reads. whereAt has one more slot than there are sources: conditions that read none of
+// them (checked once).
+func placeConds(core *gCore, srcs []gsrc, items map[string]gExpr) (onAt, whereAt [][]gExpr) {
+	n := len(srcs)
+	onAt = make([][]gExpr, n)
+	whereAt = make([][]gExpr, n+1)
 	for i, f := range core.from {
 		var conds []gExpr
 		conds = splitAnd(f.on, conds)
@@ -789,112 +858,132 @@ func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]s
 			whereAt[l] = append(whereAt[l], c)
 		}
 	}
-	probes := make([]*gprobe, n)
-	for k := 0; k < n; k++ {
-		cands := onAt[k]
-		if srcs[k].join != "LEFT" {
-			cands = append(append([]gExpr{}, onAt[k]...), whereAt[k]...)
-		}
-		for _, c := range cands {
+	return onAt, whereAt
+}
+
+// candConds are the conditions that can narrow source k: its ON, and its WHERE unless it is the
+// right side of a LEFT JOIN (there WHERE must see the NULL row).
+func candConds(srcs []gsrc, onAt, whereAt [][]gExpr, k int) []gExpr {
+	if srcs[k].join != "LEFT" {
+		return append(append([]gExpr{}, onAt[k]...), whereAt[k]...)
+	}
+	return onAt[k]
+}
+
+// eqOther says whether side[0] is a column of source k (not rowid) compared with an expression
+// side[1] that reads only earlier sources, has no subquery and no COLLATE: then source k can be
+// probed with the value of side[1].
+func eqOther(side [2]gExpr, k int, srcs []gsrc, items map[string]gExpr) (*gCol, bool) {
+	col, ok := side[0].(*gCol)
+	if !ok || resolveSource(col, srcs) != k || isRowidName(col.name) {
+		return nil, false
+	}
+	if len(subqueriesOf(side[1])) > 0 || levelOf(side[1], srcs, items) >= k {
+		return nil, false
+	}
+	if _, isCollate := side[1].(*gCollate); isCollate {
+		return nil, false
+	}
+	return col, true
+}
+
+// findProbes picks, for each source, the first col = expr condition usable to probe its rows.
+func findProbes(srcs []gsrc, onAt, whereAt [][]gExpr, items map[string]gExpr) []*gprobe {
+	probes := make([]*gprobe, len(srcs))
+	for k := range srcs {
+		for _, c := range candConds(srcs, onAt, whereAt, k) {
 			b, ok := c.(*gBin)
 			if !ok || b.op != "=" {
 				continue
 			}
 			for _, side := range [2][2]gExpr{{b.l, b.r}, {b.r, b.l}} {
-				col, ok := side[0].(*gCol)
-				if !ok || resolveSource(col, srcs) != k || isRowidName(col.name) {
-					continue
+				if col, ok := eqOther(side, k, srcs, items); ok {
+					probes[k] = &gprobe{col: srcs[k].meta.idx[col.name], other: side[1]}
+					break
 				}
-				if len(subqueriesOf(side[1])) > 0 || levelOf(side[1], srcs, items) >= k {
-					continue
-				}
-				if _, isCollate := side[1].(*gCollate); isCollate {
-					continue
-				}
-				probes[k] = &gprobe{col: srcs[k].meta.idx[col.name], other: side[1]}
-				break
 			}
 			if probes[k] != nil {
 				break
 			}
 		}
 	}
-	if stop == 0 {
-		// LIMIT 0 gives no rows: read none, but check the columns as a NULL row (a query for
-		// whether a column exists must still fail when it does not)
-		b := make([]gbind, n)
-		for i := range srcs {
-			b[i] = gbind{name: srcs[i].name, table: srcs[i].table, meta: srcs[i].meta, row: make([]gval, len(srcs[i].meta.cols))}
-		}
-		env := &genv{x: x, row: b, outer: outer, items: items}
-		if _, _, err := x.project(core, env, order); err != nil {
-			return nil, nil, nil, err
-		}
-		for _, conds := range append(append([][]gExpr{}, onAt...), whereAt...) {
-			for _, c := range conds {
-				if _, err := c.eval(env); err != nil {
-					return nil, nil, nil, err
-				}
+	return probes
+}
+
+// checkColumns evaluates the output and every condition on a NULL row, so a missing column fails
+// even when no row is read.
+func (x *gexec) checkColumns(core *gCore, srcs []gsrc, outer *genv, items map[string]gExpr, order []gOrder, onAt, whereAt [][]gExpr) error {
+	b := make([]gbind, len(srcs))
+	for i := range srcs {
+		b[i] = gbind{name: srcs[i].name, table: srcs[i].table, meta: srcs[i].meta, row: make([]gval, len(srcs[i].meta.cols))}
+	}
+	env := &genv{x: x, row: b, outer: outer, items: items}
+	if _, _, err := x.project(core, env, order); err != nil {
+		return err
+	}
+	for _, conds := range append(append([][]gExpr{}, onAt...), whereAt...) {
+		for _, c := range conds {
+			if _, err := c.eval(env); err != nil {
+				return err
 			}
 		}
-		return outputNames(core, srcs), nil, nil, nil
 	}
-	// a table not read yet is read through its indexes when every row it can give is reached
-	// through = on indexed columns; otherwise whole
-	for k := range srcs {
-		if srcs[k].t != nil {
+	return nil
+}
+
+// lazyEqs are the conditions through which every row source k can give is reached by an index:
+// col = expr and col IN (list) on its columns, with values from earlier sources only.
+func lazyEqs(srcs []gsrc, onAt, whereAt [][]gExpr, items map[string]gExpr, k int) []glazyEq {
+	var eqs []glazyEq
+	for _, c := range candConds(srcs, onAt, whereAt, k) {
+		if in, ok := c.(*gIn); ok && len(in.x) == 1 && in.sub == nil && !in.not && len(in.list) > 0 {
+			col, ok := in.x[0].(*gCol)
+			if !ok || resolveSource(col, srcs) != k || isRowidName(col.name) {
+				continue
+			}
+			usable := true
+			for _, v := range in.list {
+				_, isCollate := v.(*gCollate)
+				usable = usable && !isCollate && len(subqueriesOf(v)) == 0 && levelOf(v, srcs, items) < k
+			}
+			if usable {
+				j := srcs[k].meta.idx[col.name]
+				eqs = append(eqs, glazyEq{col: col.name, aff: srcs[k].meta.aff[j], list: in.list})
+			}
 			continue
 		}
-		var eqs []glazyEq
-		cands := onAt[k]
-		if srcs[k].join != "LEFT" {
-			cands = append(append([]gExpr{}, onAt[k]...), whereAt[k]...)
+		b, ok := c.(*gBin)
+		if !ok || b.op != "=" {
+			continue
 		}
-		for _, c := range cands {
-			if in, ok := c.(*gIn); ok && len(in.x) == 1 && in.sub == nil && !in.not && len(in.list) > 0 {
-				col, ok := in.x[0].(*gCol)
-				if !ok || resolveSource(col, srcs) != k || isRowidName(col.name) {
-					continue
-				}
-				usable := true
-				for _, v := range in.list {
-					_, isCollate := v.(*gCollate)
-					usable = usable && !isCollate && len(subqueriesOf(v)) == 0 && levelOf(v, srcs, items) < k
-				}
-				if usable {
-					j := srcs[k].meta.idx[col.name]
-					eqs = append(eqs, glazyEq{col: col.name, aff: srcs[k].meta.aff[j], list: in.list})
-				}
-				continue
-			}
-			b, ok := c.(*gBin)
-			if !ok || b.op != "=" {
-				continue
-			}
-			for _, side := range [2][2]gExpr{{b.l, b.r}, {b.r, b.l}} {
-				col, ok := side[0].(*gCol)
-				if !ok || resolveSource(col, srcs) != k || isRowidName(col.name) {
-					continue
-				}
-				if len(subqueriesOf(side[1])) > 0 || levelOf(side[1], srcs, items) >= k {
-					continue
-				}
-				if _, isCollate := side[1].(*gCollate); isCollate {
-					continue
-				}
+		for _, side := range [2][2]gExpr{{b.l, b.r}, {b.r, b.l}} {
+			if col, ok := eqOther(side, k, srcs, items); ok {
 				j := srcs[k].meta.idx[col.name]
 				eqs = append(eqs, glazyEq{col: col.name, aff: srcs[k].meta.aff[j], other: side[1]})
 				break
 			}
 		}
-		if t := x.lazyTable(srcs[k].table, srcs[k].meta, eqs); t != nil {
+	}
+	return eqs
+}
+
+// readSources reads each table not read yet: through its indexes when every row it can give is
+// reached through = on indexed columns, the first rows only for one table with no condition and a
+// LIMIT, otherwise whole.
+func (x *gexec) readSources(srcs []gsrc, onAt, whereAt [][]gExpr, items map[string]gExpr, stop int) error {
+	n := len(srcs)
+	for k := range srcs {
+		if srcs[k].t != nil {
+			continue
+		}
+		if t := x.lazyTable(srcs[k].table, srcs[k].meta, lazyEqs(srcs, onAt, whereAt, items, k)); t != nil {
 			srcs[k].t = t
 			continue
 		}
 		if n == 1 && stop > 0 && len(onAt[0]) == 0 && len(whereAt[0]) == 0 && len(whereAt[1]) == 0 {
 			// one table, no condition, a LIMIT: the first rows are enough
 			if t, err := x.firstRows(srcs[0].table, srcs[0].meta, stop); err != nil {
-				return nil, nil, nil, err
+				return err
 			} else if t != nil {
 				srcs[0].t = t
 				continue
@@ -902,160 +991,156 @@ func (x *gexec) runCore(core *gCore, outer *genv, order []gOrder, stop int) ([]s
 		}
 		t, err := x.table(srcs[k].table)
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
 		srcs[k].t, srcs[k].meta = t, t.meta
 	}
+	return nil
+}
 
-	isAgg := coreIsAgg(core, order)
-	names := outputNames(core, srcs)
-	var outRows, outKeys [][]gval
-	var groups [][][]gbind
-	cur := make([]gbind, n)
-	for i := range srcs {
-		cur[i] = gbind{name: srcs[i].name, table: srcs[i].table, meta: srcs[i].meta}
-	}
-
-	emitRow := func() error {
-		if isAgg {
-			cp := make([]gbind, n)
-			copy(cp, cur)
-			groups = append(groups, [][]gbind{cp})
-			return nil
+// allTrue says whether every condition is true for env (NULL is not true).
+func allTrue(conds []gExpr, env *genv) (bool, error) {
+	for _, c := range conds {
+		v, err := c.eval(env)
+		if err != nil {
+			return false, err
 		}
-		env := &genv{x: x, row: cur, outer: outer, items: items}
-		vals, keys, err := x.project(core, env, order)
+		if b, ok := v.truth(); !ok || !b {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// coreScan walks the joined rows of one SELECT core, nested-loop, source by source.
+type coreScan struct {
+	x             *gexec
+	core          *gCore
+	outer         *genv
+	order         []gOrder
+	stop          int
+	items         map[string]gExpr
+	srcs          []gsrc
+	onAt, whereAt [][]gExpr
+	probes        []*gprobe
+	isAgg         bool
+
+	cur              []gbind // the row of each source being tried
+	outRows, outKeys [][]gval
+	groups           [][][]gbind
+}
+
+// emitRow keeps the current joined row: as a group member for an aggregate, else projected. It
+// ends the scan (errStopScan) once enough rows are out.
+func (sc *coreScan) emitRow() error {
+	if sc.isAgg {
+		cp := make([]gbind, len(sc.cur))
+		copy(cp, sc.cur)
+		sc.groups = append(sc.groups, [][]gbind{cp})
+		return nil
+	}
+	env := &genv{x: sc.x, row: sc.cur, outer: sc.outer, items: sc.items}
+	vals, keys, err := sc.x.project(sc.core, env, sc.order)
+	if err != nil {
+		return err
+	}
+	sc.outRows = append(sc.outRows, vals)
+	sc.outKeys = append(sc.outKeys, keys)
+	if sc.stop >= 0 && len(sc.outRows) >= sc.stop {
+		return errStopScan
+	}
+	return nil
+}
+
+// walk tries every candidate row of source k against its conditions and goes on to source k+1.
+func (sc *coreScan) walk(k int) error {
+	x, srcs, cur := sc.x, sc.srcs, sc.cur
+	if k == len(srcs) {
+		return sc.emitRow()
+	}
+	s := srcs[k]
+	env := &genv{x: x, row: cur[:k+1], outer: sc.outer, items: sc.items}
+	var cand []int32
+	all := true
+	if s.t.lazy != nil {
+		c, ok, err := s.t.lazyProbe(&genv{x: x, row: cur[:k], outer: sc.outer, items: sc.items})
 		if err != nil {
 			return err
 		}
-		outRows = append(outRows, vals)
-		outKeys = append(outKeys, keys)
-		if stop >= 0 && len(outRows) >= stop {
-			return errStopScan
-		}
-		return nil
-	}
-	allTrue := func(conds []gExpr, env *genv) (bool, error) {
-		for _, c := range conds {
-			v, err := c.eval(env)
-			if err != nil {
-				return false, err
-			}
-			if b, ok := v.truth(); !ok || !b {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
-	var walk func(k int) error
-	walk = func(k int) error {
-		if k == n {
-			return emitRow()
-		}
-		s := srcs[k]
-		env := &genv{x: x, row: cur[:k+1], outer: outer, items: items}
-		var cand []int32
-		all := true
-		if s.t.lazy != nil {
-			c, ok, err := s.t.lazyProbe(&genv{x: x, row: cur[:k], outer: outer, items: items})
+		if !ok { // read the whole table from now on
+			t, err := x.table(s.table)
 			if err != nil {
 				return err
 			}
-			if !ok { // read the whole table from now on
-				t, err := x.table(s.table)
-				if err != nil {
-					return err
-				}
-				srcs[k].t = t
-				s = srcs[k]
-			} else {
-				cand, all = c, false
-			}
-		}
-		if p := probes[k]; p != nil && s.t.lazy == nil {
-			v, err := p.other.eval(&genv{x: x, row: cur[:k], outer: outer, items: items})
-			if err != nil {
-				return err
-			}
-			all = false
-			if !v.isNull() {
-				cand = s.t.probe(p.col, v)
-			}
-		}
-		matched := false
-		try := func(i int) error {
-			cur[k].row, cur[k].id = s.t.rows[i], s.t.ids[i]
-			ok, err := allTrue(onAt[k], env)
-			if err != nil || !ok {
-				return err
-			}
-			matched = true
-			if ok, err = allTrue(whereAt[k], env); err != nil || !ok {
-				return err
-			}
-			return walk(k + 1)
-		}
-		if all {
-			for i := range s.t.rows {
-				if err := try(i); err != nil {
-					return err
-				}
-			}
+			srcs[k].t = t
+			s = srcs[k]
 		} else {
-			for _, i := range cand {
-				if err := try(int(i)); err != nil {
-					return err
-				}
-			}
+			cand, all = c, false
 		}
-		if s.join == "LEFT" && !matched {
-			cur[k].row, cur[k].id = nil, 0
-			ok, err := allTrue(whereAt[k], env)
-			if err != nil {
+	}
+	if p := sc.probes[k]; p != nil && s.t.lazy == nil {
+		v, err := p.other.eval(&genv{x: x, row: cur[:k], outer: sc.outer, items: sc.items})
+		if err != nil {
+			return err
+		}
+		all = false
+		if !v.isNull() {
+			cand = s.t.probe(p.col, v)
+		}
+	}
+	matched := false
+	try := func(i int) error {
+		cur[k].row, cur[k].id = s.t.rows[i], s.t.ids[i]
+		ok, err := allTrue(sc.onAt[k], env)
+		if err != nil || !ok {
+			return err
+		}
+		matched = true
+		if ok, err = allTrue(sc.whereAt[k], env); err != nil || !ok {
+			return err
+		}
+		return sc.walk(k + 1)
+	}
+	if all {
+		for i := range s.t.rows {
+			if err := try(i); err != nil {
 				return err
 			}
-			if ok {
-				return walk(k + 1)
+		}
+	} else {
+		for _, i := range cand {
+			if err := try(int(i)); err != nil {
+				return err
 			}
 		}
-		return nil
 	}
-	ok, err := allTrue(whereAt[n], &genv{x: x, outer: outer, items: items})
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if ok {
-		if err := walk(0); err != nil && err != errStopScan {
-			return nil, nil, nil, err
-		}
-	}
-
-	if isAgg {
-		var flat [][]gbind
-		for _, g := range groups {
-			flat = append(flat, g[0])
-		}
-		rows, keys, err := x.aggregateCore(core, srcs, flat, outer, items, order)
+	if s.join == "LEFT" && !matched {
+		cur[k].row, cur[k].id = nil, 0
+		ok, err := allTrue(sc.whereAt[k], env)
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
-		outRows, outKeys = rows, keys
-	}
-	if core.distinct {
-		seen := map[string]bool{}
-		var r2, k2 [][]gval
-		for i, r := range outRows {
-			k := rowKey(r)
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			r2 = append(r2, r)
-			k2 = append(k2, outKeys[i])
+		if ok {
+			return sc.walk(k + 1)
 		}
-		outRows, outKeys = r2, k2
 	}
-	return names, outRows, outKeys, nil
+	return nil
+}
+
+// distinctOut keeps the first of rows that are equal, with their sort keys.
+func distinctOut(outRows, outKeys [][]gval) ([][]gval, [][]gval) {
+	seen := map[string]bool{}
+	var r2, k2 [][]gval
+	for i, r := range outRows {
+		k := rowKey(r)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		r2 = append(r2, r)
+		k2 = append(k2, outKeys[i])
+	}
+	return r2, k2
 }
 
 func outputNames(core *gCore, srcs []gsrc) []string {

@@ -3,9 +3,11 @@ package connector
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,12 +33,33 @@ const (
 
 	maxRPCFrameBytes   = 32 * 1024 * 1024
 	rpcCompressMinSize = 1024
+	// maxRPCDecodedBytes caps what one compressed frame may expand to. Without it the
+	// zstd decoder accepts up to 64 GiB, so a few-KiB frame could exhaust memory.
+	// Compressed responses (query results) legitimately expand past the 32 MiB wire
+	// limit, so the cap is a fixed multiple of it rather than the wire limit itself.
+	maxRPCDecodedBytes = 4 * maxRPCFrameBytes
 )
 
 var (
 	rpcZstdEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
-	rpcZstdDec, _ = zstd.NewReader(nil)
+	rpcZstdDec    = mustRPCDecoder()
 )
+
+func mustRPCDecoder() *zstd.Decoder {
+	dec, err := zstd.NewReader(nil,
+		zstd.WithDecoderMaxMemory(maxRPCDecodedBytes),
+		zstd.WithDecoderMaxWindow(maxRPCDecodedBytes),
+	)
+	if err != nil {
+		panic("auscultix-idx: zstd decoder: " + err.Error())
+	}
+	return dec
+}
+
+// tokenEqual compares a presented auth token with the configured one in constant time.
+func tokenEqual(got, want string) bool {
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
 
 type rpcQueryReq struct {
 	SessionID string `json:"sessionId,omitempty"`
@@ -147,7 +170,7 @@ func (c *Connector) serveRPCStream(rd io.Reader, wr io.Writer, compress, trusted
 				Token string `json:"token"`
 			}
 			_ = json.Unmarshal(payload, &req)
-			if c.opts.AuthToken == "" || req.Token == c.opts.AuthToken {
+			if c.opts.AuthToken == "" || tokenEqual(req.Token, c.opts.AuthToken) {
 				authed = true
 				respBytes, _ = json.Marshal(rpcGenericResp{OK: true})
 			} else {
@@ -276,6 +299,9 @@ func readRPCFrame(r io.Reader) (byte, uint32, []byte, error) {
 		if flags&rpcFlagZstd != 0 {
 			dec, err := rpcZstdDec.DecodeAll(payload, nil)
 			if err != nil {
+				if errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded) {
+					return 0, 0, nil, fmt.Errorf("RPC frame decompresses beyond %d bytes: %w", maxRPCDecodedBytes, err)
+				}
 				return 0, 0, nil, fmt.Errorf("decompress RPC frame: %w", err)
 			}
 			payload = dec

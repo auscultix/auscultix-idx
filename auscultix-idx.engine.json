@@ -1,0 +1,19 @@
+{
+  "manifest": 1,
+  "name": "auscultix-idx",
+  "version": "0.6.1",
+  "contract": 1,
+  "executable": {
+    "windows-amd64": "auscultix-idx.exe",
+    "linux-amd64": "auscultix-idx-linux-amd64",
+    "linux-arm64": "auscultix-idx-linux-arm64",
+    "darwin-amd64": "auscultix-idx-darwin-amd64",
+    "darwin-arm64": "auscultix-idx-darwin-arm64"
+  },
+  "stages": {},
+  "commands": {
+    "version": [
+      "version"
+    ]
+  }
+}

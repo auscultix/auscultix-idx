@@ -14,6 +14,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"auscultix-idx/pkg/tokenizer"
 )
 
 type gkind byte
@@ -277,7 +279,7 @@ func gcompare(a, b gval, nocase bool) int {
 	}
 	as, bs := a.s, b.s
 	if nocase {
-		as, bs = asciiLower(as), asciiLower(bs)
+		as, bs = tokenizer.ASCIILower(as), tokenizer.ASCIILower(bs)
 	}
 	return strings.Compare(as, bs)
 }
@@ -293,21 +295,6 @@ func gorder(a, b gval, nocase bool) int {
 		return 1
 	}
 	return gcompare(a, b, nocase)
-}
-
-func asciiLower(s string) string {
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c >= 'A' && c <= 'Z' {
-			b := []byte(s)
-			for j := i; j < len(b); j++ {
-				if b[j] >= 'A' && b[j] <= 'Z' {
-					b[j] += 'a' - 'A'
-				}
-			}
-			return string(b)
-		}
-	}
-	return s
 }
 
 // hashKey is a key under which values that compare equal meet (numbers and numeric text alike).
@@ -344,7 +331,7 @@ func (v gval) exactKey(nocase bool) string {
 		return "n" + strconv.FormatFloat(v.f, 'g', -1, 64)
 	}
 	if nocase {
-		return "t" + asciiLower(v.s)
+		return "t" + tokenizer.ASCIILower(v.s)
 	}
 	return "t" + v.s
 }

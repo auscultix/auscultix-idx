@@ -174,7 +174,7 @@ func Compile(s Spec) (*Analyzer, error) {
 			if s.Tokenizer == "bytes" {
 				a.filters = append(a.filters, func(ts []string) []string {
 					for i, t := range ts {
-						ts[i] = asciiLower(t)
+						ts[i] = ASCIILower(t)
 					}
 					return ts
 				})
@@ -262,7 +262,9 @@ func Compile(s Spec) (*Analyzer, error) {
 	return a, nil
 }
 
-func asciiLower(s string) string {
+// ASCIILower lowers A-Z only, leaving every other byte as it is (SQLite NOCASE and LOWER on ASCII).
+// It returns s itself when there is nothing to change.
+func ASCIILower(s string) string {
 	for i := 0; i < len(s); i++ {
 		if c := s[i]; c >= 'A' && c <= 'Z' {
 			b := []byte(s)
@@ -315,7 +317,7 @@ func (a *Analyzer) SubstringTerms(needle []byte, caseInsensitive bool) ([]string
 					return nil, false // text: Unicode case folding is not byte-wise
 				}
 			}
-			b = []byte(asciiLower(string(needle)))
+			b = []byte(ASCIILower(string(needle)))
 		} else {
 			b = []byte(strings.ToLower(string(needle)))
 		}

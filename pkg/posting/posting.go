@@ -65,6 +65,10 @@ func Decode(data []byte) []Entry {
 	if pos <= 0 || total == 0 {
 		return nil
 	}
+	// total comes from the data: never reserve more than the data can hold (an entry takes at least 2 bytes)
+	if max := uint64(len(data) / 2); total > max {
+		total = max
+	}
 	out := make([]Entry, 0, total)
 	for pos < len(data) {
 		if pos+10 > len(data) {
@@ -77,10 +81,10 @@ func Decode(data []byte) []Entry {
 			break
 		}
 		pos += n
-		end := pos + int(bodyLen)
-		if end > len(data) {
+		if bodyLen > uint64(len(data)-pos) {
 			break
 		}
+		end := pos + int(bodyLen)
 		prev := uint64(0)
 		p := pos
 		for j := 0; j < cnt && p < end; j++ {

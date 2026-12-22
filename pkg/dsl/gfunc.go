@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"auscultix-idx/pkg/segment"
+	"auscultix-idx/pkg/tokenizer"
 )
 
 var gScalarNames = map[string]bool{
@@ -142,7 +143,7 @@ func callScalar(name string, a []gval, nocase bool, e *genv) (gval, error) {
 			return v, nil
 		}
 		if name == "LOWER" {
-			return gtext(asciiLower(v.text())), nil
+			return gtext(tokenizer.ASCIILower(v.text())), nil
 		}
 		return gtext(strings.ToUpper(v.text())), nil
 	case "TRIM", "LTRIM", "RTRIM":

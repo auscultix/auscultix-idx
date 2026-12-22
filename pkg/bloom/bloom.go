@@ -87,6 +87,14 @@ func UnmarshalBinary(data []byte) (*Filter, error) {
 	}
 	k := data[0]
 	m := binary.LittleEndian.Uint64(data[1:9])
+	// m comes from the file: refuse 0 (Add would divide by zero) and more bits than the data holds
+	// (checked before rounding up, which would wrap around for m near 2^64)
+	if m == 0 {
+		return nil, errors.New("bloom: empty bitset")
+	}
+	if m > uint64(len(data)-9)*8 {
+		return nil, errors.New("bloom: truncated bitset")
+	}
 	words := int((m + 63) / 64)
 	if len(data) < 9+words*8 {
 		return nil, errors.New("bloom: truncated bitset")
