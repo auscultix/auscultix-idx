@@ -887,9 +887,9 @@ func eqOther(side [2]gExpr, k int, srcs []gsrc, items map[string]gExpr) (*gCol, 
 	return col, true
 }
 
-// findProbes picks, for each source, the first col = expr condition usable to probe its rows.
-func findProbes(srcs []gsrc, onAt, whereAt [][]gExpr, items map[string]gExpr) []*gprobe {
-	probes := make([]*gprobe, len(srcs))
+// findProbes collects, for each source, the col = expr conditions usable to probe its rows.
+func findProbes(srcs []gsrc, onAt, whereAt [][]gExpr, items map[string]gExpr) [][]gprobe {
+	probes := make([][]gprobe, len(srcs))
 	for k := range srcs {
 		for _, c := range candConds(srcs, onAt, whereAt, k) {
 			b, ok := c.(*gBin)
@@ -898,12 +898,9 @@ func findProbes(srcs []gsrc, onAt, whereAt [][]gExpr, items map[string]gExpr) []
 			}
 			for _, side := range [2][2]gExpr{{b.l, b.r}, {b.r, b.l}} {
 				if col, ok := eqOther(side, k, srcs, items); ok {
-					probes[k] = &gprobe{col: srcs[k].meta.idx[col.name], other: side[1]}
+					probes[k] = append(probes[k], gprobe{col: srcs[k].meta.idx[col.name], other: side[1]})
 					break
 				}
-			}
-			if probes[k] != nil {
-				break
 			}
 		}
 	}
@@ -1022,7 +1019,7 @@ type coreScan struct {
 	items         map[string]gExpr
 	srcs          []gsrc
 	onAt, whereAt [][]gExpr
-	probes        []*gprobe
+	probes        [][]gprobe
 	isAgg         bool
 
 	cur              []gbind // the row of each source being tried
@@ -1052,6 +1049,32 @@ func (sc *coreScan) emitRow() error {
 	return nil
 }
 
+// fewRows: a candidate list this short is not worth narrowing by another column.
+const fewRows = 16
+
+// narrow returns the shortest list of candidate rows the probes give. One column alone can match
+// most of the table (thousands of findings of one component), so while the list is long the next
+// column is tried. The caller checks every condition again.
+func narrow(t *gtable, probes []gprobe, env *genv) ([]int32, error) {
+	var cand []int32
+	for i, p := range probes {
+		v, err := p.other.eval(env)
+		if err != nil {
+			return nil, err
+		}
+		if v.isNull() {
+			return nil, nil
+		}
+		if c := t.probe(p.col, v); i == 0 || len(c) < len(cand) {
+			cand = c
+		}
+		if len(cand) <= fewRows {
+			break
+		}
+	}
+	return cand, nil
+}
+
 // walk tries every candidate row of source k against its conditions and goes on to source k+1.
 func (sc *coreScan) walk(k int) error {
 	x, srcs, cur := sc.x, sc.srcs, sc.cur
@@ -1078,14 +1101,11 @@ func (sc *coreScan) walk(k int) error {
 			cand, all = c, false
 		}
 	}
-	if p := sc.probes[k]; p != nil && s.t.lazy == nil {
-		v, err := p.other.eval(&genv{x: x, row: cur[:k], outer: sc.outer, items: sc.items})
-		if err != nil {
-			return err
-		}
+	if ps := sc.probes[k]; len(ps) > 0 && s.t.lazy == nil {
 		all = false
-		if !v.isNull() {
-			cand = s.t.probe(p.col, v)
+		var err error
+		if cand, err = narrow(s.t, ps, &genv{x: x, row: cur[:k], outer: sc.outer, items: sc.items}); err != nil {
+			return err
 		}
 	}
 	matched := false

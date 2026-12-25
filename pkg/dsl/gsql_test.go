@@ -478,3 +478,28 @@ func TestSelectiveEquality(t *testing.T) {
 	expectRows(t, cat, `SELECT name, count(*) FROM ap WHERE eco = ? AND name IN (?, ?) GROUP BY name ORDER BY name`, []any{"pypi", "p5", "p9"}, nil, [][]any{{"p5", int64(1)}})
 	expectRows(t, cat, `SELECT count(*) FROM ap WHERE eco = 'npm' AND name = 'p5' AND id > 1500`, nil, nil, [][]any{{int64(4)}})
 }
+
+// Thousands of rows of one component: the first column of the join alone matches all of them.
+func TestJoinNarrowsByEveryColumn(t *testing.T) {
+	cat := gsqlCatalog(t)
+	const n = 6000
+	var f, d []string
+	for i := range n {
+		f = append(f, fmt.Sprintf("(4, 'kernel', 'K-%d', 'High', 5.0)", i))
+		if i%3 != 0 {
+			d = append(d, fmt.Sprintf("(2, 'kernel', 'K-%d', 'S%d')", i, i%2))
+		}
+	}
+	mustExec(t, cat, "INSERT INTO findings (scan_id, comp, vuln, severity, cvss) VALUES "+strings.Join(f, ","))
+	mustExec(t, cat, "INSERT INTO triage (project_id, comp, vuln, state) VALUES "+strings.Join(d, ","))
+	start := time.Now()
+	r := mustExec(t, cat, `SELECT COUNT(*) n, COUNT(t.state) seen, SUM(CASE WHEN t.state='S1' THEN 1 ELSE 0 END) odd
+		FROM findings f LEFT JOIN triage t ON t.project_id=2 AND t.comp=f.comp AND t.vuln=f.vuln WHERE f.scan_id=4`)
+	took := time.Since(start)
+	if got, want := fmt.Sprint(rowsOf(t, r)), "[[6000 4000 2000]]"; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	if took > 2*time.Second {
+		t.Errorf("took %v: the join compares every pair", took)
+	}
+}

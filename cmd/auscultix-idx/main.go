@@ -21,7 +21,7 @@ import (
 )
 
 // version is the engine version reported by `auscultix-idx version`.
-const version = "0.6.1"
+const version = "0.6.2"
 
 const usage = "usage: auscultix-idx <version|sql|serve|put|get|del|query|compact|append|verify|stats|bench> [flags]"
 
